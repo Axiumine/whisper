@@ -1,0 +1,624 @@
+#!/usr/bin/env bash
+# pre-commit — secret guard, then the lockfile, typecheck, coverage and Qodana
+# quality gates.
+#
+# Installed as a per-repo copy (not a symlink: nothing else can move out from
+# under it). `git config core.hooksPath .githooks` is already set, and
+# package.json's `prepare` script re-runs that same command on every
+# `yarn install`, so this hook re-arms itself — there is nothing to do by hand
+# after a fresh clone.
+#
+# Checks, cheapest first — check 0 reads the working tree, checks 1-2 the
+# staged index, the lockfile check the index unconditionally:
+#   0. a working-tree env value is split across two lines        -> block
+#   1. staged PATH looks like a secret file                      -> block
+#   2. staged ADDED LINES contain a high-entropy secret          -> block
+#   3. yarn.lock / tests-integration/uv.lock resolve against a
+#      non-public registry                                       -> block
+#  3a. a generated artifact (.coverage, reports/, dist/, ...) is
+#      staged                                                    -> block
+#  3b. a staged file also has unstaged edits, so the gates below
+#      would certify a tree this commit will not contain          -> block
+#   4. tsc --noEmit finds a type error                            -> block
+#   5. coverage < 100% (line + branch + function + statement)     -> block
+#   6. Qodana finds a problem                                     -> block
+#
+# Patterns are deliberately narrow, `.env.example` is explicitly carved out of
+# the secret-path check so the committed placeholder template passes, and a
+# line that is a self-declared placeholder (`KEY=test-…`) is dropped before
+# the value scan.
+# Override a verified false positive with:
+#   git commit --no-verify
+set -uo pipefail
+
+fail=0
+
+# ---------------------------------------------------------------------------
+# Check 0 — an env value broken across two physical lines.
+#
+# dotenv ends a value at the newline *even inside quotes*, hands back the
+# truncated prefix, and then parses the orphan tail — a bare fragment with no
+# `KEY=` on it — as its own variable named after its first token. Both halves
+# are silent: nothing raises, and only a later run that depends on the full
+# value ever notices.
+#
+# Quoting does not prevent it — a correctly quoted value wraps exactly the
+# same way — so "quote anything with whitespace" is not enough on its own and
+# this runs as a gate instead.
+#
+# It reads the working tree, not the index, because the file it most needs to
+# see (the root `.env`, git-ignored — see check 6, Qodana reads QODANA_TOKEN
+# from it) is never staged. Line numbers and key names only: no value is ever
+# printed.
+#
+# A deliberate multi-line value (a PEM body, say) would trip this. This repo
+# has no such value in any dotenv — real PEM material belongs in a file read
+# by path, not inline in `.env` — and if one is ever added, `git commit
+# --no-verify`.
+# ---------------------------------------------------------------------------
+env_shape_ok() {
+	local f="$1" n=0 line trimmed val q bad=0
+	while IFS= read -r line || [ -n "$line" ]; do
+		n=$((n + 1))
+		trimmed="${line#"${line%%[![:space:]]*}"}"
+		case "$trimmed" in '' | '#'*) continue ;; esac
+		if [[ ! $trimmed =~ ^[A-Za-z_][A-Za-z_0-9]*= ]]; then
+			echo "pre-commit: $f:$n is not a KEY=VALUE line — the value above it is cut in two." >&2
+			bad=1
+			continue
+		fi
+		val="${trimmed#*=}"
+		q="${val:0:1}"
+		if [ "$q" = '"' ] || [ "$q" = "'" ]; then
+			if [ "${#val}" -lt 2 ] || [ "${val: -1}" != "$q" ]; then
+				echo "pre-commit: $f:$n — ${trimmed%%=*} opens a $q quote that never closes on this line." >&2
+				bad=1
+			fi
+		fi
+	done < "$f"
+	return "$bad"
+}
+
+# The only dotenv this repo has: the repo-root tooling file, read only by the
+# hooks (QODANA_TOKEN — see check 6). There is no per-app `.env` layout here —
+# this is a single frontend package, not a monorepo.
+env_shape_fail=0
+for envfile in .env .env.*; do
+	[ -f "$envfile" ] || continue
+	env_shape_ok "$envfile" || env_shape_fail=1
+done
+if [ "$env_shape_fail" -ne 0 ]; then
+	echo 'pre-commit: aborted — an env value is split across two lines. dotenv silently truncates it and turns the' >&2
+	echo '            orphan tail into a junk variable. Rejoin the value onto one line; no value was printed here.' >&2
+	exit 1
+fi
+
+SECRET_PATH='(^|/)(\.env(\..*)?|\.envrc|\.npmrc|\.yarnrc(\.yml)?|\.netrc|\.pgpass|id_rsa|id_dsa|id_ecdsa|id_ed25519|credentials\.json|service-account.*\.json)$|\.(pem|p12|pfx|jks)$'
+
+# SECRET_PATH's own `\.env(\..*)?` alternative — deliberately broad, to catch
+# every `.env.local`/`.env.production`/… variant — also swallows the literal
+# suffix `.example`, so `.env.example` matches it too. That is the one dotenv
+# variant this repo requires to be committed (.gitignore: `.env.* / !.env.example`;
+# see docs/QUALITY-GATES.md and the header comment above): carve it out
+# explicitly before SECRET_PATH is tested, rather than trying to make the ERE
+# alternative itself exclude one literal suffix (ERE has no negative lookahead).
+ENV_TEMPLATE_PATH='(^|/)\.env\.example$'
+
+# semgrep/ rules legitimately contain example secret patterns as literal text
+# (a rule that itself matches on TOKEN|PASSWORD|API_KEY assignments — scanning
+# the rule would be scanning a description of the rule). .gitnexus/ is the
+# code-graph index. .stryker-tmp/ is Stryker's own scratch workspace — a full
+# COPY of the instrumented source tree while a mutation run is in progress;
+# scanning it would duplicate every finding under a second, throwaway path.
+# node_modules/ is vendored dependency code, never something this repo wrote.
+SKIP_PATH='(^|/)(semgrep|\.gitnexus|\.stryker-tmp|node_modules)/'
+
+# High-entropy formats only. A placeholder (all-x, ${VAR}, empty) must never
+# match, or the guard gets disabled by the first false positive.
+#
+# Deliberately absent from this list, and why: hf_… (HuggingFace) — models
+# come from whisper.cpp's download-ggml-model.sh, which needs no auth; AKIA…
+# (AWS), mongodb://, postgres://, redis(s):// — this project has no database,
+# no cloud account and no queue; sk-… (OpenAI-style) — the whole point of this
+# repo is that inference is LOCAL, there is no cloud LLM key to leak. Carrying
+# patterns for services this repo cannot reach doesn't make the guard safer,
+# it just adds surface for a false positive.
+SECRET_VALUE='-----BEGIN [A-Z ]*PRIVATE KEY-----'
+# credential URL: `https://<userinfo>@host` — the shape of an authenticated
+# npm/yarn registry (`registry "https://<user>:<token>@host/"` in .npmrc/.yarnrc)
+# or a hosted-service DSN. First-char-not-x plus a 20-char floor keeps an
+# `https://xxxxxxxxxxxxxxxxxxxx@…` placeholder from matching.
+# (angle brackets in that example on purpose: written as a bare user:token
+# pair the comment is itself a credential URL, and Qodana's
+# HardcodedPasswords rule flags it as an error the moment this file is
+# tracked -- which it was not until the hooks were first committed)
+SECRET_VALUE+='|https://[^$x:@/[:space:]"][^:@/[:space:]"]{19,}@'
+# npm/yarn registry token — the realistic leak in a .npmrc/.yarnrc auth line.
+SECRET_VALUE+='|npm_[A-Za-z0-9]{36}'
+# dotenv style: KEY=<16+ chars>, at line start (a leading + from the diff is
+# stripped first). First-char-not-x-not-$ excludes both an all-x placeholder
+# and a `${VAR}` interpolation. Key list is what this repo can actually hold:
+# QODANA_TOKEN (Qodana Cloud), and the generic names a stray copy-pasted
+# credential is likely to use.
+#
+# APIKEY/SECRETKEY (no underscore) sit alongside API_KEY/SECRET_KEY on
+# purpose: TypeScript camelCase (this repo's real convention) drops the
+# underscore — `apiKey`/`secretKey` — so the snake_case-only form would miss
+# exactly the realistic hardcoded-credential shape. TOKEN and PASSWORD need
+# no such pair: they are already single words, so `accessToken`/`token` and
+# `password` are caught case-insensitively (see check below) without one.
+SECRET_VALUE+='|^[[:space:]]*(QODANA_TOKEN|API_KEY|APIKEY|SECRET_KEY|SECRETKEY|ACCESS_TOKEN|PASSWORD|TOKEN)=[^$x[:space:]][^[:space:]]{15,}'
+# JSON/YAML-literal style: KEY: "<16+ chars>" / KEY = "<16+ chars>" — a quoted
+# literal, never `process.env.KEY`.
+SECRET_VALUE+='|(QODANA_TOKEN|API_KEY|APIKEY|SECRET_KEY|SECRETKEY|ACCESS_TOKEN|PASSWORD|TOKEN)[[:space:]]*[:=][[:space:]]*["'"'"'][^$x"'"'"'][^"'"'"']{15,}["'"'"']'
+
+# Declared-placeholder lines, dropped before the value scan: a whole line whose *only*
+# content is `KEY=test-…` / `KEY: 'test-…'`. Anchored at both ends on purpose — it can
+# never whitelist a secret that merely appears somewhere inside a URI, a dict literal or
+# a longer expression, only a line that is itself a self-declared placeholder assignment.
+PLACEHOLDER='^[[:space:]]*[A-Za-z_][A-Za-z_0-9]*[[:space:]]*[:=][[:space:]]*'
+PLACEHOLDER+='["'"'"']?(test|dummy|fake|sample|example|placeholder|changeme|your[-_])[A-Za-z_0-9:/.-]*["'"'"']?,?[[:space:]]*$'
+
+# The `|| true` below absorbs grep's no-match exit 1 — it must not also absorb git's. A failed
+# `git diff` yields an empty list, and an empty list is exactly what "nothing staged" looks like:
+# the two loops would then scan nothing and the commit would pass by having read no files at all.
+# So git's status is taken on its own line, before grep can hide it.
+if ! all_staged="$(git diff --cached --name-only --diff-filter=ACMR)"; then
+	echo 'pre-commit: `git diff --cached` failed — refusing to commit rather than scan nothing.' >&2
+	exit 1
+fi
+staged=$(printf '%s\n' "$all_staged" | grep -Ev "$SKIP_PATH" || true)
+
+while IFS= read -r f; do
+	[ -n "$f" ] || continue
+	if printf '%s\n' "$f" | grep -Eq "$ENV_TEMPLATE_PATH"; then
+		continue
+	fi
+	if printf '%s\n' "$f" | grep -Eq "$SECRET_PATH"; then
+		echo "pre-commit: refusing to commit secret file: $f" >&2
+		fail=1
+	fi
+done <<< "$staged"
+
+while IFS= read -r f; do
+	[ -n "$f" ] || continue
+	# Added lines only, with the diff's leading '+' stripped so ^-anchors work.
+	# `--` before the pattern is load-bearing, not decoration: SECRET_VALUE's
+	# first alternative is the PEM header, which starts with `-----`, and
+	# without `--` grep reads that as an unrecognized option and exits 2 —
+	# silently disabling this entire check, since exit 2 is as falsy to `if`
+	# as exit 1 (no match) is.
+	#
+	# `-i` on the detection grep, not just the placeholder one: SECRET_VALUE's
+	# key-name alternatives are written once, so without it they only match
+	# their literal case. camelCase — this repo's real convention — capitalises
+	# instead of using `_`, so `-i` is what makes `accessToken`/`token`/
+	# `password` match the same as `ACCESS_TOKEN`/`TOKEN`/`PASSWORD` do; the
+	# APIKEY/SECRETKEY alternatives above exist because case-folding alone
+	# cannot bridge the missing underscore in `apiKey`/`secretKey`.
+	if git diff --cached -U0 --diff-filter=ACMR -- "$f" | sed -n 's/^+//p' | grep -Eiv "$PLACEHOLDER" | grep -Eqi -- "$SECRET_VALUE"; then
+		echo "pre-commit: $f adds what looks like a live secret value." >&2
+		fail=1
+	fi
+done <<< "$staged"
+
+if [ "$fail" -ne 0 ]; then
+	echo 'pre-commit: aborted. Secrets belong in a git-ignored .env; commit only the .env.example placeholder template.' >&2
+	echo 'pre-commit: if this is genuinely a placeholder, re-run with: git commit --no-verify' >&2
+	exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Check 3 — yarn.lock, and (once it exists) tests-integration/uv.lock, resolve
+# against their public registry.
+#
+# yarn writes the host a package actually resolved against into every
+# `resolved` line. A lockfile pinned to a private mirror — a LAN cache, a
+# corporate proxy — installs on one network only: `yarn install` on any other
+# clone (CI, another machine) fails resolving those exact lines, with no hint
+# that the lockfile itself is the reason. uv does the same thing with `source`
+# and `url` lines, for the Python integration suite under tests-integration/.
+#
+# Inspect the INDEX (`git show :yarn.lock`), not the working tree, for the
+# same reason the check this replaces did — a tainted blob that happens to
+# match HEAD produces no staged diff, so a staged-only check would wave
+# through exactly the state it exists to catch. Absent from the index,
+# `git show` fails and that lockfile is skipped: nothing has been staged yet,
+# so there is nothing wrong to report.
+#
+# Read `git show`'s output into a variable rather than piping it into
+# `grep -q`: -q exits on the first match, `git show` then dies of SIGPIPE, and
+# `set -o pipefail` — not set here, but the same trap applies the moment it
+# is — would turn that into a falsy pipeline. The check would silently never
+# fire.
+# ---------------------------------------------------------------------------
+FOREIGN_LOCK_REPORT=''
+
+YARN_LOCK_INDEX="$(git show ':yarn.lock' 2> /dev/null || true)"
+if [ -n "$YARN_LOCK_INDEX" ]; then
+	foreign_hosts="$(
+		printf '%s\n' "$YARN_LOCK_INDEX" \
+			| grep -oE 'resolved "https?://[^/"]+' \
+			| grep -oE 'https?://[^/"]+' \
+			| grep -vxF -e 'https://registry.yarnpkg.com' -e 'https://registry.npmjs.org' \
+			| sort -u \
+			|| true
+	)"
+	if [ -n "$foreign_hosts" ]; then
+		FOREIGN_LOCK_REPORT+="yarn.lock:"$'\n'"$(printf '%s\n' "$foreign_hosts" | sed 's/^/    /')"$'\n'
+	fi
+fi
+
+UV_LOCK_INDEX="$(git show ':tests-integration/uv.lock' 2> /dev/null || true)"
+if [ -n "$UV_LOCK_INDEX" ]; then
+	# Two hosts pass: pypi.org is the index every `source = { registry = "…" }`
+	# line names, and files.pythonhosted.org is where every sdist/wheel `url`
+	# actually downloads from — both are the public index, not a mirror of it.
+	foreign_hosts="$(
+		printf '%s\n' "$UV_LOCK_INDEX" \
+			| grep -oE '(registry|url) = "https?://[^/"]+' \
+			| grep -oE 'https?://[^/"]+' \
+			| grep -vxF -e 'https://pypi.org' -e 'https://files.pythonhosted.org' \
+			| sort -u \
+			|| true
+	)"
+	if [ -n "$foreign_hosts" ]; then
+		FOREIGN_LOCK_REPORT+="tests-integration/uv.lock:"$'\n'"$(printf '%s\n' "$foreign_hosts" | sed 's/^/    /')"$'\n'
+	fi
+fi
+
+if [ -n "$FOREIGN_LOCK_REPORT" ]; then
+	cat >&2 << EOF
+
+pre-commit: BLOCKED — a lockfile in the index resolves against a non-public registry:
+
+$FOREIGN_LOCK_REPORT
+yarn.lock must resolve against https://registry.yarnpkg.com or
+https://registry.npmjs.org; tests-integration/uv.lock against https://pypi.org
+or https://files.pythonhosted.org — or a clone without access to the host
+above cannot install.
+
+For yarn.lock this happens when a registry override (a \`registry\` line in
+.yarnrc, or the YARN_REGISTRY / npm_config_registry env var) points yarn at a
+mirror when the lockfile is regenerated. The mirror serves the same
+/{name}/-/{file}.tgz path and forwards the upstream shasum, so swapping the
+host back is enough — paths, #<sha1> fragments and integrity lines all still
+verify. Keep .yarnrc as it is, rewrite the lockfile, re-stage:
+
+    yarn lock:public
+    git add yarn.lock
+
+If that reports a URL it cannot rewrite (a git/codeload dependency), or you
+would rather re-resolve from scratch, drop the override for one run instead:
+
+    unset YARN_REGISTRY npm_config_registry   # and/or drop the override in .yarnrc
+    rm yarn.lock && yarn install
+    git add yarn.lock
+
+For tests-integration/uv.lock, the same idea, one index override away:
+
+    unset UV_INDEX_URL UV_DEFAULT_INDEX
+    uv lock --directory tests-integration
+    git add tests-integration/uv.lock
+
+EOF
+	exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Check 3a — a generated artifact is being committed.
+#
+# .gitignore is the primary defence and this is the backstop for the case that
+# actually happened: `coverage/` was ignored as a DIRECTORY, and coverage.py
+# writes a FILE called `.coverage` (a 53 KB SQLite database), so nothing
+# matched it and it sailed into a commit. The pattern below is basename-aware
+# on purpose for exactly that reason - a rule that only understands
+# directories is how the hole opened in the first place.
+#
+# Deny-list, not allow-list: a false positive here costs one `git rm --cached`,
+# while a miss costs a binary blob in history that only a rewrite removes.
+# ---------------------------------------------------------------------------
+
+ARTIFACT_RE='(^|/)(\.coverage|coverage\.xml|coverage|reports|\.qodana|\.stryker-tmp|__pycache__|\.pytest_cache|\.ruff_cache|node_modules|dist)(/|$)|\.(pyc|sqlite|sqlite3)$'
+
+if ! STAGED_PATHS="$(git diff --cached --name-only --diff-filter=d)"; then
+	echo 'pre-commit: `git diff --cached` failed — refusing to commit rather than scan nothing.' >&2
+	exit 1
+fi
+
+STAGED_ARTIFACTS=$(printf '%s\n' "$STAGED_PATHS" | grep -E "$ARTIFACT_RE" || true)
+
+if [ -n "$STAGED_ARTIFACTS" ]; then
+	{
+		echo
+		echo '────────────────────────────────────────────────────────────────────────────'
+		echo 'COMMIT BLOCKED — a generated artifact is staged.'
+		echo
+		echo "$STAGED_ARTIFACTS" | sed 's/^/  /'
+		echo
+		echo 'These are produced by a tool run (coverage databases, scan reports, build'
+		echo 'output, caches) and change on every run, so they belong in .gitignore, not'
+		echo 'in history. Untrack and ignore:'
+		echo
+		echo '  git rm --cached <path>'
+		echo '  echo "<pattern>" >> .gitignore'
+		echo
+		echo 'Note the shape of the rule you add: a bare `coverage/` line ignores the'
+		echo 'DIRECTORY and does not match a FILE named .coverage. That exact mismatch is'
+		echo 'why this check exists.'
+		echo
+		echo 'If the file genuinely belongs in the repo, add it with git commit --no-verify'
+		echo 'and narrow ARTIFACT_RE in this hook in the same commit.'
+		echo '────────────────────────────────────────────────────────────────────────────'
+	} >&2
+	exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Check 3b — the index and the working tree disagree about a staged file.
+#
+# This one is a soundness guard for every gate below it, not a style rule.
+# `tsc`, `vitest --coverage` and Qodana all read the WORKING TREE. `git commit`
+# records the INDEX. While those two agree, a green gate is a statement about
+# the revision being created. The moment a staged file also has unstaged
+# modifications they are different trees, and the gates are certifying content
+# that is not what gets committed - which is exactly how a commit here once
+# captured a stale copy of this very hook: eight files had been staged, edited
+# again, and never re-added, so the recorded revision was missing the fix that
+# the passing gate run had just verified.
+#
+# `git add -p` and other partial-staging workflows trip this deliberately. The
+# supported way to commit a subset and still have the gates mean something is
+# to make the working tree equal the index for the duration of the run:
+#
+#     git stash push --keep-index    # park the unstaged remainder
+#     git commit                     # gates now see exactly what is committed
+#     git stash pop
+#
+# No bypass variable, for the same reason checks 0-3 have none: this is not a
+# slow gate to trade away, it is the precondition that makes the slow ones
+# mean anything.
+# ---------------------------------------------------------------------------
+
+if ! UNSTAGED_PATHS="$(git diff --name-only --diff-filter=d)"; then
+	echo 'pre-commit: `git diff` failed — refusing to commit rather than skip the index/worktree check.' >&2
+	exit 1
+fi
+
+DIVERGED=''
+if [ -n "$STAGED_PATHS" ] && [ -n "$UNSTAGED_PATHS" ]; then
+	DIVERGED=$(comm -12 \
+		<(printf '%s\n' "$STAGED_PATHS" | sort -u) \
+		<(printf '%s\n' "$UNSTAGED_PATHS" | sort -u))
+fi
+
+if [ -n "$DIVERGED" ]; then
+	{
+		echo
+		echo '────────────────────────────────────────────────────────────────────────────'
+		echo 'COMMIT BLOCKED — staged files have unstaged edits on top.'
+		echo
+		echo "$DIVERGED" | sed 's/^/  /'
+		echo
+		echo 'The gates below (tsc, coverage, Qodana) read the working tree; git commits'
+		echo 'the index. For the files above those are two different versions, so a green'
+		echo 'run would certify content this commit will not contain.'
+		echo
+		echo 'Stage the rest:'
+		echo '  git add <path>'
+		echo
+		echo 'Or commit exactly the index, gates included:'
+		echo '  git stash push --keep-index && git commit && git stash pop'
+		echo '────────────────────────────────────────────────────────────────────────────'
+	} >&2
+	exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Gates 4-6 — typecheck, then 100% coverage, then Qodana. Same bars as CI,
+# before the commit instead of after the push.
+#
+# Typecheck is first: it is by far the cheapest, and `tsc --noEmit` (strict)
+# catches the one failure coverage cannot see — a type error in a branch no
+# test happens to exercise yet.
+#
+# Thresholds live in vitest.config.ts (`coverage.thresholds`: 100 on lines,
+# branches, functions and statements) and this hook never softens them. Qodana
+# scores coverage from the Cobertura report `yarn coverage` writes under
+# .qodana/code-coverage/, so that report has to exist and be current before
+# the scan runs — which is why coverage runs here first, with its exit code
+# honoured, and the scan is handed SKIP_TESTS=1 to reuse it rather than pay for
+# the suite a second time.
+#
+# `yarn mutation` (Stryker) is NOT run here — it is by far the slowest of the
+# pre-push gates and that hook already enforces it at 100%. Coverage runs here
+# only because Qodana scores it from the report above and needs it to exist.
+#
+# Caveat, same as every test-running hook: the suite sees the working tree,
+# not the staged snapshot. With unstaged edits in flight, what is tested is
+# not exactly what is committed. Stashing inside a hook risks losing work when
+# the hook fails, so it is left alone.
+#
+# Bypass: `git commit --no-verify` (whole hook) · `SKIP_QODANA=1 git commit`
+# (scan only, typecheck and coverage still gate).
+# ---------------------------------------------------------------------------
+
+# Only these can move a verdict: sources and tests (typecheck + coverage), the
+# dependency manifest (yarn.lock — SCA), the build/type/test config, the scan
+# config, and the hooks themselves. Deletions count — dropping a test file
+# lowers coverage as surely as adding untested code — so D stays in the filter.
+RELEVANT_PATHS='^(src/.*|tests/.*|index\.html|package\.json|yarn\.lock|tsconfig\.json'
+RELEVANT_PATHS+='|vite\.config\.ts|vitest\.config\.ts|stryker\.config\.json|qodana\.(yaml|sh)'
+RELEVANT_PATHS+='|ruff\.toml|semgrep/.*|\.githooks/.*|tests-integration/.*)$'
+
+# Same reasoning as the secret guard's list above: unguarded, a failed `git diff` is
+# indistinguishable from an empty one, and the empty one is the branch that exits 0 having
+# run no gate at all — the loudest possible failure would be reported as the quietest pass.
+if ! STAGED="$(git diff --cached --name-only --diff-filter=ACMRD)"; then
+	echo 'pre-commit: `git diff --cached` failed — refusing to commit rather than skip every gate.' >&2
+	exit 1
+fi
+
+if [ -z "$STAGED" ] || ! grep -Eq "$RELEVANT_PATHS" <<< "$STAGED"; then
+	echo 'pre-commit: no source/test/config changes staged — typecheck, coverage and Qodana gates skipped.'
+	exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+# $1 = what is wrong, $2… = the command(s) that fix it.
+#
+# A missing prerequisite blocks; it never warns and continues. A gate that
+# steps aside when it cannot run is not a gate, it is the hole this hook
+# exists to close, reopened one condition lower. So every check below prints
+# the one command that fixes it and exits 1.
+gate_block() {
+	local reason="$1"
+	shift
+	{
+		echo
+		echo "pre-commit: BLOCKED — $reason"
+		echo
+		echo 'Fix it with:'
+		echo
+		printf '    %s\n' "$@"
+		echo
+		echo 'Bypass once (CI and pre-push still gate): git commit --no-verify'
+		echo
+	} >&2
+	exit 1
+}
+
+if ! command -v node > /dev/null 2>&1; then
+	gate_block 'node not found in PATH.' \
+		'# install Node.js, then re-run the commit:' \
+		'https://nodejs.org/'
+fi
+
+if ! command -v yarn > /dev/null 2>&1; then
+	gate_block 'yarn not found in PATH — it is the only way to run anything in this repo: tsc, vitest and Stryker are all invoked through it.' \
+		'corepack enable   # or: npm install -g yarn'
+fi
+
+if [ ! -d "$ROOT/node_modules" ]; then
+	gate_block 'node_modules is missing — dependencies were never installed.' \
+		'yarn install'
+fi
+
+echo 'pre-commit: checking types (tsc --noEmit)…'
+
+if ! yarn typecheck; then
+	gate_block 'tsc --noEmit found a type error (tsconfig.json: strict: true).' \
+		'yarn typecheck'
+fi
+
+echo 'pre-commit: types clean.'
+echo 'pre-commit: running tests + the 100% coverage gate…'
+
+mkdir -p "$ROOT/.qodana/code-coverage"
+
+if ! yarn coverage; then
+	cat >&2 << 'EOF'
+
+pre-commit: BLOCKED — tests failed, or coverage is below 100%.
+
+vitest.config.ts gates every line, branch, function and statement at 100%
+(coverage.thresholds), over the whole `src/**/*.ts` tree — an untested new
+module fails here even if nothing imports it yet. Add the missing test —
+never lower the threshold.
+
+The coverage table above names the exact uncovered lines/branches.
+Full policy: docs/QUALITY-GATES.md
+Bypass once (pre-push still gates): git commit --no-verify
+EOF
+	exit 1
+fi
+
+echo 'pre-commit: 100% coverage held.'
+
+if [ -n "${SKIP_QODANA:-}" ]; then
+	echo 'pre-commit: Qodana gate skipped — SKIP_QODANA is set.' >&2
+	exit 0
+fi
+
+if ! command -v qodana > /dev/null 2>&1; then
+	gate_block 'the qodana CLI is not in PATH.' \
+		'# install it, then re-run the commit:' \
+		'https://github.com/JetBrains/qodana-cli#installation'
+fi
+
+if ! command -v docker > /dev/null 2>&1; then
+	gate_block 'docker not found in PATH — the CLI runs the linter in a container.' \
+		'# install Docker Engine, then re-run the commit:' \
+		'https://docs.docker.com/engine/install/'
+fi
+
+if ! docker info > /dev/null 2>&1; then
+	gate_block 'docker daemon not reachable.' \
+		'sudo systemctl start docker'
+fi
+
+for required in qodana.yaml qodana.sh; do
+	if [ ! -f "$ROOT/$required" ]; then
+		gate_block "$required missing from the repo root." \
+			"git checkout $required"
+	fi
+done
+
+# Track the image declared in qodana.yaml rather than hard-coding a tag here, so
+# bumping the version in one place cannot leave the hook scanning with an older
+# linter than CI.
+QODANA_IMAGE="$(grep -oE 'jetbrains/qodana-js:[0-9][0-9.]*' "$ROOT/qodana.yaml" | head -n 1 || true)"
+
+if [ -z "$QODANA_IMAGE" ]; then
+	gate_block "no 'jetbrains/qodana-js:<version>' image line found in qodana.yaml." \
+		'# restore the `linter:` key, then re-run the commit:' \
+		'git checkout qodana.yaml'
+fi
+
+# The CLI would pull this itself. Blocking instead keeps a slow or unreachable
+# Docker Hub from turning into a failed commit: one explicit pull per image
+# bump, versus a network flake on any commit.
+if ! docker image inspect "$QODANA_IMAGE" > /dev/null 2>&1; then
+	gate_block "linter image $QODANA_IMAGE not present locally." \
+		"docker pull $QODANA_IMAGE"
+fi
+
+# Metadata check only — the value is never read here. qodana.sh sources it
+# into the process env without printing it. Process environment first, then
+# the git-ignored root .env. That file is tooling-only — it holds no runtime
+# config and nothing under src/ reads it; there is no server in this repo to
+# have its own dotenv.
+if [ -z "${QODANA_TOKEN:-}" ] \
+	&& { [ ! -f "$ROOT/.env" ] || ! grep -q '^[[:space:]]*QODANA_TOKEN=' "$ROOT/.env"; }; then
+	gate_block 'no QODANA_TOKEN in the environment or .env — Qodana 2023.2+ refuses to start without it.' \
+		'# get a project token from https://qodana.cloud, then:' \
+		"echo 'QODANA_TOKEN=<token>' >> .env"
+fi
+
+echo "pre-commit: running Qodana ($QODANA_IMAGE)…"
+
+# SKIP_TESTS=1 reuses the coverage XML just written above instead of
+# re-running the suite a second time inside qodana.sh.
+if ! SKIP_TESTS=1 "$ROOT/qodana.sh" --results-dir "$ROOT/.qodana/results"; then
+	cat >&2 << 'EOF'
+
+pre-commit: BLOCKED — Qodana failed.
+
+The gate lives in qodana.yaml: testCoverageThresholds 100 total / 100 fresh,
+severityThresholds critical/high = 0 (SCA + inspections), plus the license
+audit. Findings are listed above, with a report link on qodana.cloud.
+
+Local SARIF: .qodana/results/qodana.sarif.json
+
+This exit code also covers infrastructure failures (daemon died mid-scan, out
+of disk). If the report shows no findings, it was not a finding.
+
+Bypass once (typecheck and coverage still gate): SKIP_QODANA=1 git commit
+EOF
+	exit 1
+fi
+
+echo 'pre-commit: Qodana clean. Proceeding with commit.'
+exit 0

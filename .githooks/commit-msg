@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Enforces commit message format for this repo.
+# Also applies the house banned-word policy.
+#
+# Format rules:
+#   Human: <type>(<scope>): <subject>
+#   AI:    🤖 <type>(<scope>): <subject>
+# Allowed types: feat|fix|chore|docs|refactor|ci
+# Scope is optional. When present it must name a real module (see SCOPES
+# below) — this is not a rename-forwarding layer, so a typo'd scope is a
+# silent no-op unless something rejects it here.
+# Merge/revert commits bypass format checks (not banned-word check).
+# Subject: max 150 chars. Body: max 10 lines, wrap at 150.
+
+COMMIT_MSG_FILE="$1"
+
+TYPES="feat|fix|chore|docs|refactor|ci"
+MAX_LEN=150
+
+# Known scopes, read off CLAUDE.md's Map table (the source-file-to-role
+# mapping) plus the cross-cutting concerns that don't map to a single file.
+# Bare module basenames — `audio` for src/audio/capture.ts and the pipeline as
+# a whole, `wav` for src/audio/wav.ts, and so on — not a `src/`-prefixed path.
+# qodana, semgrep and stryker name the three scan configs this repo's own
+# tooling owns, same tier as `hooks` and `ci`. Extend this list, don't rewrite
+# history, when a real scope doesn't fit.
+SCOPES="audio|capture|segmenter|wav|transcribe|queue|client|ui|transcript|devices|main"
+SCOPES+="|tests|hooks|ci|deps|docs|tooling|qodana|semgrep|stryker"
+
+# git has NOT cleaned this file yet, so scan a cleaned copy, never the file.
+# What is still in there and never reaches the commit:
+#   - the `#` comment template (branch, staged file list, the "lines starting
+#     with '#' will be ignored" blurb)
+#   - under `commit.verbose` or `git commit -v`, the entire staged diff, below a
+#     `# ---- >8 ----` scissors line and NOT `#`-prefixed
+# Scanning either rejects a perfectly good message: any diff over 10 lines fails
+# the body-length check, and committing a file that merely *contains* the string
+# `Co-Authored-By` fails the banned-word check.
+# Leading blanks go too, so line 1 of CLEAN is the subject and `tail -n +2` the body.
+CLEAN=$(sed -e '/^#.*>8/,$d' "$COMMIT_MSG_FILE" | grep -vE '^#' | sed -e '/./,$!d')
+MSG=$(printf '%s\n' "$CLEAN" | head -1)
+
+# Banned words — no AI attribution anywhere in commit messages.
+# This is a deliberate LOCAL policy (not upstream fallout, not an oversight):
+# the user's stated house style is that authorship trailers naming an AI
+# co-author do not belong in this repo's history. Keep it even though nothing
+# else in this file is repo-specific in the same way.
+if printf '%s\n' "$CLEAN" | grep -qiE 'Co-Authored-By'; then
+  MATCHED=$(printf '%s\n' "$CLEAN" | grep -iE 'Co-Authored-By' | head -3)
+  echo ""
+  echo "  BANNED WORD IN COMMIT MESSAGE"
+  echo ""
+  echo "  Commit messages must not contain: Co-Authored-By"
+  echo "  Drop the trailer (and any line naming an AI co-author) and re-commit."
+  echo "  Matched:"
+  echo "$MATCHED" | sed 's/^/    /'
+  echo ""
+  exit 1
+fi
+
+# Allow git-generated merge and revert commits
+if echo "$MSG" | grep -qE "^(Merge |Revert )"; then
+  exit 0
+fi
+
+# Enforce subject line length limit
+if [ "${#MSG}" -gt "$MAX_LEN" ]; then
+  echo ""
+  echo "  COMMIT MESSAGE TOO LONG"
+  echo ""
+  echo "  Subject line is ${#MSG} characters (max $MAX_LEN)."
+  echo "  Got: $MSG"
+  echo ""
+  exit 1
+fi
+
+# Enforce body limits: max lines and max width.
+# Excluded: blank lines, trailers (Key: value), lines with no whitespace
+# (URLs, long identifiers). Comments are already gone from CLEAN.
+MAX_BODY_LINES=10
+BODY_LINES=$(printf '%s\n' "$CLEAN" | tail -n +2 \
+  | grep -vE '^\s*$' \
+  | grep -vE '^[A-Za-z-]+: ' || true)
+
+if [ -n "$BODY_LINES" ]; then
+  BODY_COUNT=$(echo "$BODY_LINES" | wc -l)
+  if [ "$BODY_COUNT" -gt "$MAX_BODY_LINES" ]; then
+    echo ""
+    echo "  COMMIT BODY TOO LONG"
+    echo ""
+    echo "  Body is $BODY_COUNT lines (max $MAX_BODY_LINES, excluding blanks/trailers)."
+    echo "  Keep the body terse: what changed and why. Detail belongs in"
+    echo "  PR descriptions or docs, not the commit message."
+    echo ""
+    exit 1
+  fi
+  WIDE_LINE=$(echo "$BODY_LINES" | grep -E '\s' | awk -v max="$MAX_LEN" 'length($0) > max { print; exit }')
+  if [ -n "$WIDE_LINE" ]; then
+    echo ""
+    echo "  COMMIT BODY LINE TOO WIDE"
+    echo ""
+    echo "  Wrap body lines at $MAX_LEN characters."
+    echo "  Got: $WIDE_LINE"
+    echo ""
+    exit 1
+  fi
+fi
+
+# Allow human format:  <type>(<scope>): <subject>
+# Allow AI format:     🤖 <type>(<scope>): <subject>
+# Scope, if present, must be one of SCOPES — checked as its own step so a
+# rejected scope gets its own message instead of falling into the generic
+# "invalid format" error below.
+if echo "$MSG" | grep -qE "^(🤖 )?($TYPES)\(.+\): .+"; then
+  SCOPE=$(echo "$MSG" | sed -E "s/^(🤖 )?($TYPES)\(([^)]*)\):.*/\3/")
+  if ! echo "$SCOPE" | grep -qE "^($SCOPES)$"; then
+    echo ""
+    echo "  UNKNOWN COMMIT SCOPE"
+    echo ""
+    echo "  Got scope: $SCOPE"
+    echo ""
+    echo "  Known scopes:"
+    echo "    audio:      audio | capture | segmenter | wav"
+    echo "    transcribe: transcribe | queue | client"
+    echo "    ui:         ui | transcript | devices"
+    echo "    app:        main"
+    echo "    other:      tests | hooks | ci | deps | docs | tooling | qodana | semgrep | stryker"
+    echo ""
+    echo "  Add a real module to this list rather than inventing a scope, or"
+    echo "  drop the (scope) — it is optional."
+    echo ""
+    exit 1
+  fi
+  exit 0
+fi
+
+if echo "$MSG" | grep -qE "^(🤖 )?($TYPES): .+"; then
+  exit 0
+fi
+
+echo ""
+echo "  INVALID COMMIT MESSAGE"
+echo ""
+echo "  Got:      $MSG"
+echo ""
+echo "  Expected:"
+echo "    Human:  <type>(<scope>): <subject>"
+echo "    AI:     🤖 <type>(<scope>): <subject>"
+echo ""
+echo "  Types: feat | fix | chore | docs | refactor | ci"
+echo "  Scope: optional; if given, must be a known module — e.g. feat(segmenter): ..."
+echo ""
+echo "  Examples:"
+echo "    docs: update README setup steps"
+echo "    fix(queue): drop stale interim job before enqueueing the replacement"
+echo "    🤖 chore: bump vitest to 4.1.11"
+echo ""
+exit 1

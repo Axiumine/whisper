@@ -1,0 +1,43 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "_comment": {
+    "mutate": "src/types.ts is excluded: type declarations only, erased at compile time — there's no logic to execute, so no mutant in there could ever be killed by a test.",
+    "thresholds": "high = low = break = 100: the gate is 100%, per the user's directive. No intermediate threshold — a single surviving mutant breaks the build, fixed with a new test or a deleted dead branch, never with the threshold.",
+    "reporters": "json is the machine-readable verdict that .githooks/pre-push reads (reports/mutation/mutation.json); html is for humans to read, clear-text/progress are for terminal output during the run.",
+    "coverageAnalysis": "perTest: Stryker runs only the tests that cover a given mutant instead of the whole suite for each one — essential to stay fast on a full run over src/**.",
+    "tsconfigFile": "Deliberately pointed at a file that doesn't exist. Stryker's TSConfigPreprocessor rewrites `extends`/`references` paths when the tsconfig ends up in the sandbox, but it does so by calling ts.parseConfigFileTextToJson, an API removed in TypeScript 7 (the native compiler): with a tsconfig present, the run dies with 'ts.parseConfigFileTextToJson is not a function' before generating a single mutant. Our tsconfig.json has neither `extends` nor `references` and only internal relative paths, so that rewrite would be a no-op anyway — skipping it loses nothing. The alternative, `inPlace: true`, avoids the same crash but mutates the real sources on disk during the run — unacceptable if the run stops halfway through.",
+    "ignorePatterns": "Stryker does NOT read .gitignore: without these patterns it also copies tests-integration/.venv into the sandbox (about 1050 files) and the run goes from 101 to 1050 files examined. Same exclusion list as qodana.yaml, for the same reason."
+  },
+  "testRunner": "vitest",
+  "mutate": [
+    "src/**/*.ts",
+    "!src/types.ts"
+  ],
+  "coverageAnalysis": "perTest",
+  "tempDirName": ".stryker-tmp",
+  "reporters": [
+    "html",
+    "clear-text",
+    "progress",
+    "json"
+  ],
+  "htmlReporter": {
+    "fileName": "reports/mutation/mutation.html"
+  },
+  "jsonReporter": {
+    "fileName": "reports/mutation/mutation.json"
+  },
+  "thresholds": {
+    "high": 100,
+    "low": 100,
+    "break": 100
+  },
+  "ignorePatterns": [
+    "tests-integration",
+    "coverage",
+    ".qodana",
+    "reports",
+    "mutants"
+  ],
+  "tsconfigFile": "stryker-no-tsconfig.json"
+}

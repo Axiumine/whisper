@@ -1,0 +1,45 @@
+# Semgrep target exclusions for this repo.
+#
+# WHY THIS FILE EXISTS — it is not a list of things we chose to skip, it is a
+# list we are forced to restate. With no .semgrepignore anywhere in the scanned
+# tree, Semgrep applies a *built-in* default ignore list before any rule in
+# semgrep/custom.yml runs: a matching file is never collected as a candidate
+# target, so no rule's own `paths:` can reach it either way. That built-in list
+# ends with `test/  tests/  testsuite/  *_test.go`, which made this repo's
+# entire tests/ tree invisible to every custom rule — verified: both
+# tests/unit/main.test.ts and tests/integration/app.test.ts carry a bare 8081
+# literal that whisper-port-8081-duplication flags under src/ or specs/ and did
+# not flag under tests/. See semgrep/README.md, "Known gap", for the full
+# reproduction.
+#
+# The *presence* of this file replaces the built-in list rather than adding to
+# it, so an empty file would not be a fix: tests/ would be scanned again, but so
+# would .git/, node_modules/ and dist/. Everything below is therefore the
+# built-in list carried forward verbatim, MINUS the test/tests/testsuite line.
+#
+# Consequence to keep in mind when editing semgrep/custom.yml: tests/ is now a
+# scanned target like any other. A rule meant only for production code needs an
+# explicit `paths.include` (whisper-segmenter-wall-clock already has one), not
+# the accident of a default that no longer applies.
+
+# VCS admin dirs
+.git
+.svn
+_darcs
+
+# Large or generated paths
+build/
+vendor/
+dist/
+*.min.js
+.env/
+.tox/
+
+# Package-manager trees
+node_modules/
+.npm/
+.yarn/
+.venv/
+_opam/
+_build/
+_cargo/

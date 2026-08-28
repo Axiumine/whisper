@@ -1,0 +1,764 @@
+#!/usr/bin/env bash
+# Six gates, all blocking:
+#   1. semgrep    — SAST: vendored rules, pinned image, offline
+#   2. trivy      — dependency advisories, HIGH+CRITICAL, read from yarn.lock
+#                   and tests-integration/uv.lock
+#   3. lint       — tsc --noEmit, then ruff check + ruff format --check for
+#                   the Python integration suite
+#   4. coverage   — 100% lines+branches (vitest.config.ts's own floor), plus
+#                   the live whisper-server integration suite
+#   5. mutation   — 100% mutation score (Stryker's own JSON verdict)
+#   6. Qodana     — inspections, SAST, license audit, coverage
+#
+# Coverage proves the lines ran. Mutation proves the assertions actually catch
+# a change in them. Qodana proves nothing else regressed — and is the only
+# gate that ever sees the merge commit (see gate 6). Neither number may be
+# lowered: if one goes red the fix is a test, a deleted dead branch, or — for
+# a provably equivalent mutant — a documented Stryker `ignore` with the
+# reachability argument written next to it.
+#
+# Ahead of all six: node, yarn, and — because gates 3 and 4 also shell out to
+# `uv run --directory tests-integration` for the Python integration suite —
+# uv. This repo has no per-app `.python-version` pin to check the way the
+# Node/yarn original checked `engines.node`: `uv run` provisions the
+# interpreter tests-integration/pyproject.toml declares on its own, the first
+# time it is asked to.
+#
+# Enabled by `git config core.hooksPath .githooks`, which is already set.
+# package.json's `prepare` script re-runs that same command on every
+# `yarn install`, so a fresh clone re-arms this hook the first time anyone
+# installs — there is nothing to do by hand.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# ---------------------------------------------------------------------------
+# Preflight — node, yarn, node_modules, then uv (for tests-integration/).
+#
+# `command -v` is a boolean test, safe under `set -e` on its own. Every check
+# below blocks rather than warns: a gate that steps aside when it cannot run
+# is not a gate, it is the hole this hook exists to close, reopened one
+# condition lower.
+# ---------------------------------------------------------------------------
+
+# $1 = what is wrong, $2… = the command(s) that fix it. Same contract as every
+# gate below.
+preflight_block() {
+	local reason="$1"
+	shift
+	{
+		echo
+		echo '────────────────────────────────────────────────────────────────────────────'
+		echo "PUSH BLOCKED — $reason"
+		echo
+		echo 'Fix it with:'
+		echo
+		printf '    %s\n' "$@"
+		echo '────────────────────────────────────────────────────────────────────────────'
+	} >&2
+	exit 1
+}
+
+command -v node > /dev/null 2>&1 ||
+	preflight_block 'node not found in PATH.' \
+		'# install Node.js, then push again:' \
+		'https://nodejs.org/'
+
+command -v yarn > /dev/null 2>&1 ||
+	preflight_block 'yarn not found in PATH — every local gate below shells out to it.' \
+		'corepack enable   # or: npm install -g yarn'
+
+[ -d node_modules ] ||
+	preflight_block 'node_modules is missing — dependencies were never installed.' \
+		'yarn install'
+
+command -v uv > /dev/null 2>&1 ||
+	preflight_block 'uv not found in PATH — gates 3 and 4 run the Python integration suite under tests-integration/ through it.' \
+		'curl -LsSf https://astral.sh/uv/install.sh | sh'
+
+# ---------------------------------------------------------------------------
+# Gate 1 — Semgrep (SAST). Coverage and mutation ask whether the code is
+# tested; this one asks whether it is safe. Deliberately push-only: it needs
+# Docker and the pinned image, and a hook paid per commit is a hook that gets
+# bypassed out of habit. Push is the layer that matters anyway — it is the
+# only one that ever sees a merge commit.
+#
+# It runs FIRST because it is by far the cheapest of the six (~1-3 s against
+# the minutes the rest take together), so a rule violation is reported before
+# a full coverage + mutation + Qodana run.
+#
+# Every rule lives under semgrep/ — there is no registry-pack reference at
+# all, per semgrep/README.md — and the container runs --network none, so the
+# verdict is offline and reproducible: the pinned image tag is the only moving
+# part.
+#
+# ⚠️ This is NOT the same scan as Qodana's SAST. Qodana runs JetBrains
+# inspections over the whole tree; this runs only this repo's own rules —
+# checks specific to this codebase that no general-purpose linter or Qodana
+# profile knows about.
+#
+# Bypass: `SKIP_SEMGREP=1 git push` — for a Docker outage, never for a finding.
+# ---------------------------------------------------------------------------
+
+if [ -n "${SKIP_SEMGREP:-}" ]; then
+	echo 'pre-push [1/6]: Semgrep gate skipped — SKIP_SEMGREP is set.' >&2
+else
+	# $1 = what is wrong, $2… = the command(s) that fix it. Same contract as the
+	# preflight above: a missing prerequisite blocks, it never warns and continues.
+	semgrep_block() {
+		local reason="$1"
+		shift
+		{
+			echo
+			echo '────────────────────────────────────────────────────────────────────────────'
+			echo "PUSH BLOCKED — $reason"
+			echo
+			echo 'Fix it with:'
+			echo
+			printf '    %s\n' "$@"
+			echo
+			echo 'Bypass once (every other gate still runs): SKIP_SEMGREP=1 git push'
+			echo '────────────────────────────────────────────────────────────────────────────'
+		} >&2
+		exit 1
+	}
+
+	# An absent ruleset is not an empty ruleset: `--config semgrep/` on a missing
+	# directory is an error, but a half-restored one would scan with whatever
+	# survived and report 0 findings, which reads exactly like a pass.
+	[ -d semgrep ] ||
+		semgrep_block 'semgrep/ is missing from the repo root — every rule this gate runs is vendored there.' \
+			'git checkout semgrep'
+
+	command -v docker > /dev/null 2>&1 ||
+		semgrep_block 'docker not found in PATH — the scan runs inside the pinned semgrep container.' \
+			'# install Docker Engine, then push again:' \
+			'https://docs.docker.com/engine/install/'
+
+	docker info > /dev/null 2>&1 ||
+		semgrep_block 'docker daemon not reachable.' \
+			'sudo systemctl start docker'
+
+	# Read the tag out of semgrep/README.md — "Exactly the command the CI gate
+	# uses" is its own words — rather than hard-coding it a second time here.
+	# Same reasoning as the Qodana gate reading its linter out of qodana.yaml:
+	# bumping the image in one place must not leave this hook checking for a
+	# tag no scan actually uses.
+	SEMGREP_IMAGE="$(grep -oE 'semgrep/semgrep:[0-9][0-9.]*' semgrep/README.md | head -n 1 || true)"
+
+	[ -n "$SEMGREP_IMAGE" ] ||
+		semgrep_block 'no semgrep/semgrep:<version> image line found in semgrep/README.md.' \
+			'# restore the documented run command, then push again:' \
+			'git checkout semgrep/README.md'
+
+	# The container would be pulled on demand. Blocking instead keeps a slow or
+	# unreachable Docker Hub from turning into a failed push: one explicit pull
+	# per image bump, versus a network flake on any push.
+	docker image inspect "$SEMGREP_IMAGE" > /dev/null 2>&1 ||
+		semgrep_block "semgrep image $SEMGREP_IMAGE is not present locally." \
+			"docker pull $SEMGREP_IMAGE"
+
+	echo "pre-push [1/6]: running the SAST gate ($SEMGREP_IMAGE)…"
+
+	if ! docker run --rm --network none -v "$PWD":/src:ro "$SEMGREP_IMAGE" \
+		semgrep --config /src/semgrep --error --metrics=off --disable-version-check --quiet /src; then
+		cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — Semgrep found something, or the scan could not run.
+
+Every finding is printed above with its rule id and the code it matched.
+
+  1. A true positive is fixed in the source, never in the ruleset.
+  2. A genuine false positive gets an inline `// nosemgrep: <rule-id>` with
+     the reason written on the line above it. Never a bare `// nosemgrep`,
+     which silences every rule on that line, and never a weakened or deleted
+     rule to make a real finding disappear — the fix belongs in the source
+     that tripped it, not in the ruleset that caught it.
+
+Re-run the human-readable form (drops --quiet) from semgrep/README.md, then
+push again.
+────────────────────────────────────────────────────────────────────────────
+MSG
+		exit 1
+	fi
+
+	echo 'pre-push [1/6]: Semgrep clean.'
+fi
+
+# ---------------------------------------------------------------------------
+# Gate 2 — Trivy (dependency advisories). Gate 1 asks whether the code this
+# repo wrote is safe; this one asks whether the code it installed is. Qodana's
+# SCA inspection runs too (see qodana.yaml), but it is the linter's own
+# dependency scan — belt and suspenders, not a substitute for either.
+#
+# Trivy reads yarn.lock and tests-integration/uv.lock natively — no separate
+# audit command needed.
+#
+# ⚠️ `--include-dev-deps` is load-bearing, not a widening of scope. Trivy
+# suppresses development and testing dependencies by DEFAULT — its own log
+# line says so — and CLAUDE.md is explicit that "dependencies" stays empty
+# here: every package this repo installs is a devDependency. Without the flag
+# the JS side of this gate is structurally vacuous. Measured on this tree with
+# trivy 0.70.0: yarn.lock 48 packages scanned without it vs 305 with, and
+# tests-integration/uv.lock 1 vs 14 — 257 JS and 13 Python packages that no
+# gate looked at. Nothing found here ever ships in a browser, only in a
+# contributor's or CI's own toolchain, so triage it as a dev-tool finding —
+# but a compromised build/test tool is still a supply-chain risk, so a HIGH or
+# CRITICAL still blocks the push.
+#
+# ⚠️ `--skip-dirs '**/node_modules'` is load-bearing, not the harmless no-op it
+# would be in a pure-backend repo: node_modules IS a real, populated directory
+# here. But it is not a second source of truth — it is exactly what
+# `yarn install` regenerates FROM yarn.lock, so scanning both would double
+# every finding under two paths for the one dependency tree yarn.lock already
+# describes, and it would be by far the slowest part of the scan. yarn.lock
+# stays the one thing trivy reads for the JS/TS side. `--skip-dirs '**/.venv'`
+# is the same logic for whatever `uv sync` vendors under
+# tests-integration/.venv, and `--skip-dirs '**/.stryker-tmp'` keeps a mutation
+# run's own instrumented-source copy from being scanned as a second target.
+#
+# The '**/' prefixes are not decoration. trivy matches --skip-dirs patterns
+# against the path relative to the scan root, so a bare `node_modules` would
+# skip only /src/node_modules — and node_modules here lives at the repo root,
+# which a bare spelling would still catch, but .venv lives under
+# tests-integration/ and would not be. Keeping every entry '**/'-prefixed is
+# one consistent rule instead of a per-directory judgment call.
+#
+# The vulnerability database is a large download shared through the named
+# docker volume below, so only the first run on a machine pays for it, and it
+# updates itself independently of the pinned image tag: a tree that is clean
+# today can go red tomorrow with no commit in between. That is the gate
+# working, not flaking.
+#
+# Bypass: `SKIP_TRIVY=1 git push` — for a Docker or network outage, never for a
+# finding.
+# ---------------------------------------------------------------------------
+
+if [ -n "${SKIP_TRIVY:-}" ]; then
+	echo 'pre-push [2/6]: dependency-advisory gate skipped — SKIP_TRIVY is set.' >&2
+else
+	# Same contract as every gate above: a missing prerequisite blocks, it never
+	# warns and continues.
+	trivy_block() {
+		local reason="$1"
+		shift
+		{
+			echo
+			echo '────────────────────────────────────────────────────────────────────────────'
+			echo "PUSH BLOCKED — $reason"
+			echo
+			echo 'Fix it with:'
+			echo
+			printf '    %s\n' "$@"
+			echo
+			echo 'Bypass once (every other gate still runs): SKIP_TRIVY=1 git push'
+			echo '────────────────────────────────────────────────────────────────────────────'
+		} >&2
+		exit 1
+	}
+
+	TRIVY_IMAGE='aquasec/trivy:0.70.0'
+
+	# An absent lockfile is not an empty one: trivy would find nothing to read,
+	# report nothing and exit 0, which reads exactly like a clean tree.
+	[ -f yarn.lock ] ||
+		trivy_block 'yarn.lock is missing from the repo root — the scan would have nothing to read for the JS/TS dependency tree and would pass by having scanned nothing.' \
+			'yarn install'
+
+	# tests-integration/ is allowed to not exist yet (see the header comment on
+	# the preflight above), but once it does, its lockfile is not optional.
+	if [ -d tests-integration ] && [ ! -f tests-integration/uv.lock ]; then
+		trivy_block 'tests-integration/ exists but tests-integration/uv.lock is missing.' \
+			'uv lock --directory tests-integration'
+	fi
+
+	command -v docker > /dev/null 2>&1 ||
+		trivy_block 'docker not found in PATH — the scan runs inside the pinned trivy container.' \
+			'# install Docker Engine, then push again:' \
+			'https://docs.docker.com/engine/install/'
+
+	docker info > /dev/null 2>&1 ||
+		trivy_block 'docker daemon not reachable.' \
+			'sudo systemctl start docker'
+
+	docker image inspect "$TRIVY_IMAGE" > /dev/null 2>&1 ||
+		trivy_block "trivy image $TRIVY_IMAGE is not present locally." \
+			"docker pull $TRIVY_IMAGE"
+
+	echo "pre-push [2/6]: checking dependency advisories ($TRIVY_IMAGE)…"
+
+	# --db-repository is not a preference: the default mirror answers 404 for
+	# the database layer here and trivy treats that as fatal rather than
+	# falling back. The mount is read-only — the scan reads the tree and the
+	# cache volume, and writes nothing into the repo.
+	if ! docker run --rm \
+		-v "$PWD":/src:ro \
+		-v trivy-db-cache:/root/.cache/trivy \
+		"$TRIVY_IMAGE" fs \
+		--db-repository ghcr.io/aquasecurity/trivy-db:2 \
+		--ignorefile /src/.trivyignore \
+		--scanners vuln \
+		--include-dev-deps \
+		--severity HIGH,CRITICAL \
+		--exit-code 1 \
+		--skip-version-check \
+		--skip-dirs '**/node_modules' \
+		--skip-dirs '**/.stryker-tmp' \
+		--skip-dirs '**/.qodana' \
+		--skip-dirs '**/dist' \
+		--skip-dirs '**/.venv' \
+		/src; then
+		cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — a HIGH or CRITICAL advisory in the scanned tree, or the scan
+could not run. Both exit 1; the output above says which.
+
+Every finding is printed with its CVE id, the version installed and the
+version that fixes it. In order:
+
+  1. Upgrade the dependency:
+         yarn up <name>                                   (JS/TS side)
+         uv lock --upgrade-package <name> --directory tests-integration   (Python side)
+     If it is transitive, `yarn why <name>` (or, on the Python side,
+     `uv tree --invert --package <name> --directory tests-integration`)
+     names what pulls it in — that is the one to move.
+  2. Only when there is no upgrade path: a `.trivyignore` entry, one line per
+     CVE id, with a comment naming the risk-register row that accepted it.
+     Reviewed, per finding, dated. Never a --severity edit, never a blanket
+     ignore.
+
+See the header comment above this gate for what a dev-dependency finding does
+and does not mean here — it still blocks, and it still needs triage.
+────────────────────────────────────────────────────────────────────────────
+MSG
+		exit 1
+	fi
+
+	echo 'pre-push [2/6]: no HIGH or CRITICAL advisory in the scanned tree.'
+fi
+
+# ---------------------------------------------------------------------------
+# Gate 3 — lint/typecheck. Cheapest of the local (non-Docker) gates and the
+# one failure the two gates below it cannot see: a type error or a reformat.
+# `tsc --noEmit` covers the whole tree tsconfig.json includes (src, tests,
+# vite.config.ts, vitest.config.ts) — not just src/. The Python side is
+# checked the same way it will be run in gate 4: through
+# `uv run --directory tests-integration`.
+# ---------------------------------------------------------------------------
+
+echo 'pre-push [3/6]: checking types (tsc --noEmit)…'
+
+if ! yarn typecheck; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — tsc --noEmit found a type error (tsconfig.json: strict: true).
+
+Fix it, then re-run:
+
+    yarn typecheck
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
+
+echo 'pre-push [3/6a]: types clean. Checking the Python integration suite (ruff)…'
+
+[ -f tests-integration/pyproject.toml ] ||
+	preflight_block 'tests-integration/pyproject.toml is missing — the Python integration suite has not landed yet, and gates 3-4 need it to run ruff and pytest against.' \
+		'git status tests-integration/'
+
+LINT_FAILED=0
+uv run --directory tests-integration ruff check . || LINT_FAILED=1
+uv run --directory tests-integration ruff format --check . || LINT_FAILED=1
+
+if [ "$LINT_FAILED" -ne 0 ]; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — tests-integration/ is not ruff-clean.
+
+Fix it with:
+
+    uv run --directory tests-integration ruff check --fix .
+    uv run --directory tests-integration ruff format .
+
+and commit what it rewrote. Never silence a rule to get a push through: a path
+that genuinely does not apply belongs in ruff.toml's exclude list, with the
+reason written next to it.
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
+
+echo 'pre-push [3/6]: lint and formatting clean, JS/TS and Python.'
+
+# ---------------------------------------------------------------------------
+# Gate 4 — 100% coverage, plus the live whisper-server integration suite.
+#
+# The whisper-server probe runs FIRST, before either suite: this repo has no
+# backend of its own, so tests-integration/ talks to the real binary, not a
+# mock — and failing here with the exact start command is far more useful
+# than watching pytest time out request by request against a closed port.
+# Never started from the hook itself (CLAUDE.md: it is long-running and the
+# user keeps it in a dedicated terminal) — only probed.
+#
+# The Cobertura XML `yarn coverage` writes under .qodana/code-coverage/, one
+# report for the JS/TS side, is also what gate 6 scores against: qodana.yaml
+# reads coverage from there rather than running the suite itself, and
+# SKIP_TESTS=1 in gate 6 is what tells qodana.sh to reuse exactly this run
+# instead of paying for it twice.
+#
+# vitest.config.ts's own thresholds (100 on lines/branches/functions/
+# statements) and tests-integration/pyproject.toml's own
+# `[tool.coverage.report] fail_under = 100` are what actually gate — this hook
+# never adds or softens a threshold, it only decides when the two suites run.
+# ---------------------------------------------------------------------------
+
+echo 'pre-push [4/6]: checking whisper-server is reachable on 127.0.0.1:8081…'
+
+if ! timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8081' 2> /dev/null; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — whisper-server is not listening on 127.0.0.1:8081.
+
+tests-integration/ exercises the real server, not a mock — there is no
+backend in this repo to fake it with. Start it (in its own terminal; this hook
+will not start it for you):
+
+    cd /path/to/workdir/whisper.cpp && ./build/bin/whisper-server -m models/ggml-large-v3-turbo.bin -l it -t 16 --port 8081
+
+then push again. No skip: a live-server test that silently no-ops when the
+server is down would pass on every machine that forgot to start it.
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
+
+echo 'pre-push [4/6]: whisper-server is up. Enforcing 100% test coverage…'
+
+mkdir -p .qodana/code-coverage
+
+if ! yarn coverage; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — tests failed, or coverage is below 100%.
+
+Fix it (do NOT lower the thresholds in vitest.config.ts's `coverage.thresholds`):
+  1. Add the missing tests for the uncovered lines / branches / functions.
+  2. If the uncovered code is unreachable or dead, delete it.
+  3. Re-run until every metric reports 100%:
+         yarn coverage
+
+Full policy: docs/QUALITY-GATES.md
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
+
+echo 'pre-push [4/6a]: 100% coverage held. Running the Python integration suite…'
+
+if ! uv run --directory tests-integration pytest --cov; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — the Python integration suite failed, or its own coverage is
+below 100%.
+
+tests-integration/pyproject.toml's [tool.coverage.report] gates this at
+fail_under = 100, branch = true — this hook never softens it. Add the missing
+test; never lower the threshold. Re-run:
+
+    uv run --directory tests-integration pytest --cov --cov-report=term-missing
+
+Full policy: docs/QUALITY-GATES.md
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
+
+echo 'pre-push [4/6]: 100% coverage held, JS/TS and Python.'
+
+# ---------------------------------------------------------------------------
+# Gate 5 — mutation. `yarn mutation` (Stryker) is run with its exit code
+# deliberately ignored (`|| true` below), for the same reason the mutmut
+# original never trusted a bare exit code: the only honest verdict is the
+# machine-readable report Stryker itself writes, reports/mutation/mutation.json
+# (the "json" reporter in stryker.config.json) — read back with `node -e`
+# rather than grep/sed, exactly the reasoning the original gave for parsing
+# JSON with Python instead of bash: a hand-rolled text scrape looks right
+# until a mutant renames a field.
+#
+# A pass needs a non-empty scored population and, across every mutant in every
+# file, zero with a status of Survived, NoCoverage, CompileError or
+# RuntimeError. Survived/NoCoverage are Stryker's names for exactly what mumut
+# called survived/no_tests; CompileError and RuntimeError have no mumut
+# analogue but mean the same thing in spirit — the mutant was never actually
+# proven caught, so they gate too. A missing report, invalid JSON, or a
+# `files` key restructured by a schema change all fail loudly rather than
+# comparing `undefined` to 0.
+#
+# Timeout is deliberately NOT in that list, and Ignored is deliberately not in
+# the denominator. Both are Stryker's own accounting, reproduced here rather
+# than second-guessed: a gate that claims to read the verdict Stryker itself
+# writes and then applies a stricter formula of its own is not reading a
+# verdict, it is inventing one — and it blocks pushes on runs Stryker passed.
+#
+#   * Timeout counts with the killed. A mutant that hangs the suite *was*
+#     detected: it changed observable behaviour enough to stop the run
+#     finishing. This tree has 5, all in loops that a mutated bound turns
+#     infinite; `yarn mutation` reports "mutation score of 100.00" and exits 0
+#     with them present, and this gate must agree with that.
+#   * Ignored is excluded entirely. An explicit, reasoned `// Stryker disable`
+#     (see the fix text below) is not a mutant that survived, it is a mutant
+#     never run — counting it as bad would make writing the reachability
+#     argument this gate demands *cause* the block it is meant to lift.
+#
+# An empty scored population is still not a pass — a missing file, an empty
+# report, or a tree where every mutant is ignored means nothing was actually
+# proven, and that blocks exactly like a real survivor.
+#
+# By far the slowest gate here, which is also why it runs after lint and
+# coverage rather than before: a change that fails either of those never pays
+# for a mutation run at all.
+#
+# Bypass: `SKIP_MUTATION=1 git push` — for an infra outage that stops the run
+# from completing, never for an actual surviving mutant.
+# ---------------------------------------------------------------------------
+
+if [ -n "${SKIP_MUTATION:-}" ]; then
+	echo 'pre-push [5/6]: mutation gate skipped — SKIP_MUTATION is set.' >&2
+else
+	echo 'pre-push [5/6]: running mutation testing (this is the slow one)…'
+
+	yarn mutation || true
+
+	MUTATION_OK=1
+	if ! MUTATION_REPORT="$(node -e '
+const fs = require("fs");
+const path = "reports/mutation/mutation.json";
+
+if (!fs.existsSync(path)) {
+  console.log("no reports/mutation/mutation.json -- yarn mutation did not run, or crashed before writing a report");
+  process.exit(1);
+}
+
+let report;
+try {
+  report = JSON.parse(fs.readFileSync(path, "utf8"));
+} catch (err) {
+  console.log(`reports/mutation/mutation.json is not valid JSON: ${err.message}`);
+  process.exit(1);
+}
+
+if (!report.files || typeof report.files !== "object") {
+  console.log(`reports/mutation/mutation.json has no "files" object -- the reporter schema changed, or the run produced an empty report`);
+  process.exit(1);
+}
+
+const counts = {};
+let total = 0;
+for (const file of Object.values(report.files)) {
+  for (const mutant of file.mutants ?? []) {
+    total += 1;
+    counts[mutant.status] = (counts[mutant.status] ?? 0) + 1;
+  }
+}
+
+const n = (status) => counts[status] ?? 0;
+
+// The mutation-score denominator Stryker itself uses: detected + undetected,
+// with Ignored and the two error statuses left out of it. Recomputed here so
+// the number this gate prints is the number `yarn mutation` printed, not a
+// second, stricter score that disagrees with the tool it is quoting.
+// (No apostrophes in this block: the whole script is a single-quoted shell
+// string, and one would end it early.)
+const detected = n("Killed") + n("Timeout");
+const undetected = n("Survived") + n("NoCoverage");
+const scored = detected + undetected;
+
+const bad = ["Survived", "NoCoverage", "CompileError", "RuntimeError"]
+  .reduce((sum, status) => sum + n(status), 0);
+const ok = total > 0 && scored > 0 && bad === 0;
+
+console.log(
+  `${detected}/${scored} detected (${n("Killed")} killed + ${n("Timeout")} timeout) -- ` +
+  `survived=${n("Survived")} noCoverage=${n("NoCoverage")} ` +
+  `compileError=${n("CompileError")} runtimeError=${n("RuntimeError")} ` +
+  `ignored=${n("Ignored")} of ${total} generated`
+);
+process.exit(ok ? 0 : 1);
+')"; then
+		MUTATION_OK=0
+	fi
+
+	if [ "$MUTATION_OK" -ne 1 ]; then
+		{
+			echo
+			echo '────────────────────────────────────────────────────────────────────────────'
+			echo 'PUSH BLOCKED — mutation score is below 100%.'
+			echo
+			echo "$MUTATION_REPORT"
+			echo
+			echo 'Every surviving mutant is an edit Stryker made to the source that no test'
+			echo 'noticed. There is no threshold to lower here — the gate reads the JSON verdict'
+			echo 'Stryker itself writes, not a percentage anyone configured. Fix it:'
+			echo '  1. `npx stryker run` writes an HTML report to reports/mutation/mutation.html'
+			echo '     — open it and filter by Survived to see exactly which mutants got through.'
+			echo '  2. Strengthen the assertion that should have caught it. A bare'
+			echo '     `expect(fn).toThrow()` with no message check passes for every possible'
+			echo '     error Stryker can produce — assert which one. A mock only'
+			echo '     checked with `toHaveBeenCalled()` passes for every argument mutation —'
+			echo '     assert the exact call args.'
+			echo '  3. Only when the mutant is provably equivalent — the mutated code cannot'
+			echo '     behave differently on any reachable input — mark it in stryker.config.json'
+			echo "     (\`ignorePatterns\` / an inline \`// Stryker disable next-line <mutator>\`)"
+			echo '     with the reachability argument written directly above it. A disable with no'
+			echo '     argument, or one added to silence a mutant nobody actually reasoned about,'
+			echo '     is the threshold-lowering this gate exists to prevent.'
+			echo
+			echo 'Re-run `yarn mutation` until reports/mutation/mutation.json shows survived=0'
+			echo 'noCoverage=0 compileError=0 runtimeError=0 with a non-empty scored population.'
+			echo 'Timeouts and ignored mutants are not failures here: Stryker counts a timeout'
+			echo 'as detected and leaves ignored out of the score, and so does this gate.'
+			echo 'Full policy: docs/QUALITY-GATES.md'
+			echo
+			echo 'Bypass once (semgrep, trivy, lint and coverage still gate): SKIP_MUTATION=1 git push'
+			echo '────────────────────────────────────────────────────────────────────────────'
+		} >&2
+		exit 1
+	fi
+
+	echo "pre-push [5/6]: 100% mutation score held ($MUTATION_REPORT)."
+fi
+
+# ---------------------------------------------------------------------------
+# Gate 6 — Qodana. It runs here as well as in pre-commit, for two reasons that
+# pre-commit structurally cannot cover.
+#
+# 1. `git merge --no-ff` never fires pre-commit. Git runs that hook for
+#    `git commit` only, so in the branch → commit → merge → push flow the merge
+#    commit — the one revision that actually reaches origin — is the single
+#    commit no pre-commit scan ever sees. Two individually clean branches can
+#    merge into a tree that is not.
+# 2. Qodana Cloud files every report under the branch it was produced on, and
+#    pre-commit always runs on the feature branch, before the commit exists. A
+#    repo gated only there can never produce a `main`-tagged report, so `main`
+#    is not offered as the cloud project's default branch and the "new
+#    problems" baseline has nothing stable to compare against. This hook runs
+#    after the merge, standing on main, which is exactly the revision the
+#    baseline wants.
+#
+# SKIP_TESTS=1: gate 4 has already written a current Cobertura XML under
+# .qodana/code-coverage/, and qodana.sh would otherwise re-run the suite
+# itself with `|| true`, swallowing the exit code. Reuse the report rather
+# than pay for it twice.
+#
+# Bypass: `SKIP_QODANA=1 git push` (semgrep, trivy, lint, coverage and mutation
+# still gate).
+# ---------------------------------------------------------------------------
+
+if [ -n "${SKIP_QODANA:-}" ]; then
+	echo 'pre-push [6/6]: Qodana gate skipped — SKIP_QODANA is set.' >&2
+	exit 0
+fi
+
+# $1 = what is wrong, $2… = the command(s) that fix it. Same contract as every
+# gate above.
+push_block() {
+	local reason="$1"
+	shift
+	{
+		echo
+		echo '────────────────────────────────────────────────────────────────────────────'
+		echo "PUSH BLOCKED — $reason"
+		echo
+		echo 'Fix it with:'
+		echo
+		printf '    %s\n' "$@"
+		echo
+		echo 'Bypass once (semgrep, trivy, lint, coverage and mutation still gate): SKIP_QODANA=1 git push'
+		echo '────────────────────────────────────────────────────────────────────────────'
+	} >&2
+	exit 1
+}
+
+command -v qodana > /dev/null 2>&1 ||
+	push_block 'the qodana CLI is not in PATH.' \
+		'# install it, then push again:' \
+		'https://github.com/JetBrains/qodana-cli#installation'
+
+command -v docker > /dev/null 2>&1 ||
+	push_block 'docker not found in PATH — the CLI runs the linter in a container.' \
+		'# install Docker Engine, then push again:' \
+		'https://docs.docker.com/engine/install/'
+
+docker info > /dev/null 2>&1 ||
+	push_block 'docker daemon not reachable.' \
+		'sudo systemctl start docker'
+
+for required in qodana.yaml qodana.sh; do
+	[ -f "$required" ] ||
+		push_block "$required missing from the repo root." \
+			"git checkout $required"
+done
+
+# Track the image declared in qodana.yaml rather than hard-coding a tag here,
+# so bumping the version in one place cannot leave the hook scanning with an
+# older linter than a manual run would use.
+LINTER="$(grep -oE 'jetbrains/qodana-js:[0-9][0-9.]*' qodana.yaml | head -n 1 || true)"
+
+[ -n "$LINTER" ] ||
+	push_block "no 'jetbrains/qodana-js:<version>' image line found in qodana.yaml." \
+		'# restore the `linter:` key, then push again:' \
+		'git checkout qodana.yaml'
+
+# The CLI would pull this itself. Blocking instead keeps a slow or unreachable
+# Docker Hub from turning into a failed push: one explicit pull per image
+# bump, versus a network flake on any push.
+docker image inspect "$LINTER" > /dev/null 2>&1 ||
+	push_block "linter image $LINTER not present locally." \
+		"docker pull $LINTER"
+
+# Metadata check only — the value is never read here. qodana.sh loads
+# QODANA_TOKEN from the process environment first, and only then from the
+# git-ignored root .env. That file is tooling-only — it carries no runtime
+# config, and there is no server in this repo to have its own dotenv.
+{
+	[ -n "${QODANA_TOKEN:-}" ] ||
+		{ [ -f .env ] && grep -q '^[[:space:]]*QODANA_TOKEN=' .env; }
+} ||
+	push_block 'no QODANA_TOKEN in the environment or in .env — Qodana 2023.2+ refuses to start without one.' \
+		'# get a project token from https://qodana.cloud, then:' \
+		"echo 'QODANA_TOKEN=<token>' >> .env"
+
+echo "pre-push [6/6]: enforcing the Qodana gate ($LINTER)…"
+
+if ! SKIP_TESTS=1 ./qodana.sh --results-dir .qodana/results; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — Qodana failed.
+
+The gate lives in qodana.yaml: severityThresholds critical/high at 0, plus
+testCoverageThresholds 100 total / 100 fresh (scored from the Cobertura XML
+gate 4 just wrote) and the third-party license audit. Findings are listed
+above, with a report link on qodana.cloud.
+
+Local SARIF: .qodana/results/qodana.sarif.json
+
+This exit code also covers infrastructure failures (daemon died mid-scan, out
+of disk). If the report shows no findings, it was not a finding.
+
+Bypass once (semgrep, trivy, lint, coverage and mutation still gate):
+SKIP_QODANA=1 git push
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
+
+echo 'pre-push: Qodana clean. Pushing.'

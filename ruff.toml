@@ -1,0 +1,38 @@
+# ruff config shared by the whole repo (one root ruff.toml, not one per package:
+# see .githooks/pre-commit, check 4). Today the only Python part is
+# tests-integration/ — the contract tests against whisper-server — so the
+# Vite/TypeScript tree is excluded wholesale: ruff has nothing to say about
+# .ts, and making it walk node_modules/dist would only waste time.
+target-version = "py313"
+line-length = 100
+
+# The patterns are ANCHORED to the root with the leading slash. Without it, ruff
+# treats them as unanchored gitignore patterns and matches a directory of that
+# name at ANY depth: "src" and "tests" were also excluding tests-integration/src
+# and tests-integration/tests, i.e. all the Python in the repo, and
+# `ruff check .` reported "All checks passed!" without looking at a single file.
+# node_modules stays unanchored: there we do want it excluded everywhere.
+extend-exclude = [
+    "/src",
+    "/tests",         # the root tests/ is the Vitest (TypeScript) suite, not Python
+    "node_modules",
+    "/dist",
+    "/docs",
+    "/.qodana",
+    "/.gitnexus",
+]
+
+[lint]
+select = [
+    "E",   # pycodestyle
+    "F",   # pyflakes
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+    "SIM", # flake8-simplify
+    "RUF", # ruff-specific rules
+    "ANN", # flake8-annotations — every function annotated, no implicit `Any`
+]
+
+[lint.isort]
+known-first-party = ["whisper_contract"]

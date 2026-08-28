@@ -1,0 +1,18 @@
+# .trivyignore — targeted exceptions to trivy's warnings, one per CVE.
+#
+# Rule: never an entry without first verifying that no upgrade fixing the CVE exists, and
+# never a --severity change to make it disappear from the filter instead of reading it. Every
+# line below is a CVE ID (or GHSA), with the reason it was accepted and the date it was
+# accepted — never a bare ID, or in six months nobody will know why it's there. An expired
+# entry (the upgrade that fixed it has since shipped) gets removed, not auto-renewed.
+#
+# A blanket "cover everything" ignore is forbidden: no wildcards, no pattern that silences a
+# whole package or a whole severity — one ignore is valid for the exact ID that justifies it.
+#
+# Format for each entry (one CVE per line, comment above it):
+#   # <reason for acceptance>. Accepted on YYYY-MM-DD by <who>.
+#   CVE-XXXX-YYYYY
+#
+# No exceptions currently present: no scan has yet shown one to be necessary. If
+# `./qodana.sh` or the pre-push hook flags a HIGH/CRITICAL CVE with no upgrade available,
+# the entry goes here with its justification — not silenced somewhere else.

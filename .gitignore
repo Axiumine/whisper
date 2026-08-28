@@ -1,0 +1,40 @@
+node_modules/
+dist/
+.vite/
+*.local
+.DS_Store
+
+# Secrets: only the .env.example template is versioned (see docs/QUALITY-GATES.md).
+.env
+.env.*
+!.env.example
+
+# Quality-gate artifacts.
+.qodana/
+coverage/
+# coverage.py's SQLite database for tests-integration/: a run artifact, not
+# covered by `coverage/` since that's a directory.
+.coverage
+reports/
+.stryker-tmp/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.gitnexus/
+
+# JetBrains IDE: local machine configuration, not versioned.
+.idea/
+
+# Package-manager config: per-machine, never shared. A `registry` line pointing
+# at a LAN mirror (or an auth token) must not reach a clone that cannot see
+# that host. The only versioned file naming a registry is yarn.lock, and it
+# must stay the public one — enforced by .githooks/pre-commit check 3.
+.yarnrc
+.yarnrc.yml
+.npmrc
+
+# Machine-specific agent notes: the real paths, LAN hostnames and ports that
+# CLAUDE.md deliberately writes as placeholders. This repo is public — nothing
+# here may be committed.
+CLAUDE.local.md

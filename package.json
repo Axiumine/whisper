@@ -1,0 +1,32 @@
+{
+  "name": "whisper-live-stt",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Local live speech-to-text: whisper.cpp whisper-server + Vite/TypeScript frontend",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "coverage": "vitest run --coverage",
+    "mutation": "stryker run",
+    "lock:public": "node scripts/lockfile-public-registry.mjs",
+    "lock:check": "node scripts/lockfile-public-registry.mjs --check",
+    "prepare": "git config core.hooksPath .githooks"
+  },
+  "devDependencies": {
+    "@stryker-mutator/core": "^10.0.0",
+    "@stryker-mutator/vitest-runner": "^10.0.0",
+    "@types/node": "^26.4.0",
+    "@vitest/coverage-v8": "^4.1.11",
+    "jsdom": "^30.0.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.2",
+    "vitest": "^4.1.11"
+  }
+}
