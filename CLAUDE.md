@@ -55,9 +55,12 @@ ss -ltnp | grep 8081
 never run.
 
 Sample WAV for `tests-integration/`'s `live` tests (real speech, 16 kHz mono):
-`/path/to/workdir/whisper.cpp/samples/jfk.wav` — set the `WHISPER_SAMPLE_WAV` env var to the real
-path (see `tests-integration/README.md`). `conftest.py` fails, never skips, when the file is
-missing, so the `live` tests block until that variable points somewhere real.
+`/path/to/workdir/whisper.cpp/samples/jfk.wav`. `WHISPER_SAMPLE_WAV` must point at it; the real
+path is in `CLAUDE.local.md`. It belongs in the git-ignored root `.env` (`WHISPER_SAMPLE_WAV=…`,
+documented in `.env.example`), which is where `pre-push` reads it from when the process environment
+doesn't already have it — a shell-profile `export` alone does *not* reach a push driven from a tool
+call, because that shell is non-interactive and skips `~/.bashrc`. `conftest.py` fails, never
+skips, when the file is missing, and `pre-push` blocks on it before running any suite.
 
 Environment facts already verified: Debian 13 (trixie), NVIDIA RTX PRO 4000 Blackwell (`sm_120`,
 driver 590.x), `cmake`/`g++`/`node`/`yarn` present. Debian's `nvidia-cuda-toolkit` is 12.4 and

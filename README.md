@@ -201,11 +201,19 @@ cd tests-integration
 uv sync
 uv run ruff check .
 uv run ruff format --check .
-uv run pytest --cov
+uv run --env-file ../.env pytest --cov
 ```
 
-It needs `whisper-server` listening on `:8081` (start command in [`CLAUDE.md`](CLAUDE.md)) and
-**never skips** — if the server is down, the gate blocks rather than passing silently.
+It needs two things and blocks on either, because it **never skips** — a live-server test that
+quietly no-ops would pass on every machine that forgot to set it up:
+
+1. `whisper-server` listening on `:8081` (start command in [`CLAUDE.md`](CLAUDE.md)).
+2. `WHISPER_SAMPLE_WAV` pointing at a 16 kHz mono WAV of real speech, which the `live` tests POST
+   to the server to assert real text comes back — see [Configuring the live-test sample
+   WAV](#configuring-the-live-test-sample-wav) just below.
+
+If either is missing, `pre-push` says so before running any suite, and there is no `SKIP_` variable
+for this gate.
 
 Static analysis runs alongside: Qodana (`./qodana.sh`), Semgrep (a vendored offline ruleset), and
 Trivy (dependency advisories).
@@ -215,6 +223,29 @@ Trivy (dependency advisories).
 again re-enables them if they were ever disabled. Hook order, the per-gate `SKIP_*` bypass
 variables, and the standing rule that a bypass is for an infrastructure outage and never for a
 finding: `docs/QUALITY-GATES.md`.
+
+### Configuring the live-test sample WAV
+
+`samples/jfk.wav` in the whisper.cpp clone is the file to point at: 11 seconds of real speech,
+already 16 kHz mono. It ships with whisper.cpp, not with this repo, so its path differs per machine
+and is configured rather than committed. It goes in the git-ignored `.env` at the repo root — the
+same file `QODANA_TOKEN` lives in, and the one place any machine-specific gate value belongs
+(template and per-key documentation: [`.env.example`](.env.example)):
+
+```bash
+cp .env.example .env    # first time only
+echo 'WHISPER_SAMPLE_WAV=/path/to/workdir/whisper.cpp/samples/jfk.wav' >> .env
+```
+
+Use an absolute path: the value is read literally, so a `~` will not expand. Any 16 kHz mono WAV of
+real speech works — the assertion is that the transcript comes back non-empty, not that it says
+anything in particular — but a file of silence will fail it.
+
+`pre-push` reads the process environment first and falls back to `.env`, so `WHISPER_SAMPLE_WAV=…
+git push` is a valid one-off and CI can pass the value as an ordinary environment variable with no
+`.env` at all. A by-hand `pytest` run gets it from the same file via `uv run --env-file ../.env`
+(shown above); exporting it in your shell profile works too, and then neither the flag nor the
+`.env` entry is needed.
 
 ### Installing behind a private registry mirror
 

@@ -63,6 +63,29 @@ uv run pytest -m "not live"
 | `WHISPER_SERVER_URL` | `http://127.0.0.1:8081` | server base URL for the `live` tests |
 | `WHISPER_SAMPLE_WAV` | `/path/to/workdir/whisper.cpp/samples/jfk.wav` | 16 kHz mono WAV of real speech; not copied into the repo |
 
+Both defaults are placeholders in the sense that matters: the URL default is
+right on a normal local setup, the WAV default is a path that exists on no
+machine, so `WHISPER_SAMPLE_WAV` is the one that has to be set. `conftest.py`
+**fails** rather than skipping when it doesn't resolve — the whole point of
+this suite.
+
+Set it once, in the git-ignored `.env` at the **repo root** (not in this
+directory) — the same file `QODANA_TOKEN` lives in, documented key by key in
+`.env.example`:
+
+```bash
+cd ..                   # repo root
+cp .env.example .env    # first time only
+echo 'WHISPER_SAMPLE_WAV=/path/to/workdir/whisper.cpp/samples/jfk.wav' >> .env
+```
+
+Absolute path — the value is read literally and a `~` will not expand. That
+one file then serves both callers: `.githooks/pre-push` reads the key out of
+it (process environment first, so CI can just export the variable), and a
+by-hand run picks it up with `uv run --env-file ../.env`. Exporting it in
+your shell profile instead works for the by-hand run and for a push from that
+same shell.
+
 ## Commands
 
 ```bash
@@ -70,7 +93,7 @@ cd tests-integration
 uv sync
 uv run ruff check .
 uv run ruff format --check .          # ruff.toml lives at the repo root, shared
-uv run pytest --cov --cov-report=term-missing
+uv run --env-file ../.env pytest --cov --cov-report=term-missing
 ```
 
 Coverage: `[tool.coverage.report]` in `pyproject.toml` blocks below 100% on

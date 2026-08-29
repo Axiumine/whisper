@@ -415,7 +415,55 @@ echo 'pre-push [3/6]: lint and formatting clean, JS/TS and Python.'
 # statements) and tests-integration/pyproject.toml's own
 # `[tool.coverage.report] fail_under = 100` are what actually gate — this hook
 # never adds or softens a threshold, it only decides when the two suites run.
+#
+# Two things are probed before either suite starts: the server (TCP) and the
+# speech sample the `live` tests POST to it (WHISPER_SAMPLE_WAV). Both fail the
+# suite anyway if they are missing — conftest.py fails rather than skipping, by
+# design — but discovering it after a full `yarn coverage` run costs minutes
+# for what is a one-line fix either way.
 # ---------------------------------------------------------------------------
+
+# The sample WAV lives in the whisper.cpp clone, outside this repo, so its path
+# is machine-specific and cannot be tracked here. Resolution order is the one
+# qodana.sh already uses for QODANA_TOKEN: the process environment first (that
+# is how CI would pass it), then the git-ignored .env.
+#
+# Sourced in a SUBSHELL, not with `set -a; . ./.env` in place: .env also holds
+# QODANA_TOKEN, and sourcing it here would export that token into every child
+# of this hook — vitest, uv, pytest, the Qodana container. The subshell prints
+# one variable and exits, so only that one crosses back, while bash still does
+# the quote-stripping .env.example promises.
+if [ -z "${WHISPER_SAMPLE_WAV:-}" ] && [ -f .env ]; then
+	WHISPER_SAMPLE_WAV="$(set -a; . ./.env; set +a; printf '%s' "${WHISPER_SAMPLE_WAV:-}")"
+	export WHISPER_SAMPLE_WAV
+fi
+
+# Unset and unreadable are the same failure to a developer, and `-r ""` is
+# false, so one test covers both.
+if [ ! -r "${WHISPER_SAMPLE_WAV:-}" ]; then
+	cat >&2 << 'MSG'
+
+────────────────────────────────────────────────────────────────────────────
+PUSH BLOCKED — WHISPER_SAMPLE_WAV does not point at a readable file.
+
+tests-integration/'s `live` tests POST a real 16 kHz mono WAV of speech to
+whisper-server and assert it comes back as non-empty text. That file ships
+with whisper.cpp, not with this repo, so the path to it differs per machine
+and is configured rather than committed:
+
+    echo 'WHISPER_SAMPLE_WAV=/path/to/workdir/whisper.cpp/samples/jfk.wav' >> .env
+
+.env is git-ignored and .env.example documents the key. An absolute path — no
+`~`, it is read literally, not expanded. The process environment wins over
+.env, so `WHISPER_SAMPLE_WAV=… git push` is a valid one-off too.
+
+No skip, for the same reason the server probe below blocks: conftest.py fails
+rather than skipping when the sample is missing, and a `live` test that
+quietly no-ops is worse than one that is red.
+────────────────────────────────────────────────────────────────────────────
+MSG
+	exit 1
+fi
 
 echo 'pre-push [4/6]: checking whisper-server is reachable on 127.0.0.1:8081…'
 

@@ -212,12 +212,17 @@ run in this order (the hook's own `[N/6]` progress lines match this numbering):
 3. Lint: `tsc --noEmit`, then — for the Python integration suite —
    `uv run --directory tests-integration ruff check .` and `ruff format --check .`. No bypass
    variable for either half.
-4. One combined gate: a TCP probe of `127.0.0.1:8081` (fails fast with the exact
-   `whisper-server` start command if nothing answers), then `yarn coverage` at its 100% floor,
-   then `uv run --directory tests-integration pytest --cov` at *its* 100% floor
+4. One combined gate, two probes then two suites. The probes: `WHISPER_SAMPLE_WAV` must resolve to
+   a readable file (the speech sample the `live` tests POST — resolved from the process
+   environment first, then from the git-ignored `.env`, the same order `qodana.sh` uses for
+   `QODANA_TOKEN`), and a TCP probe of `127.0.0.1:8081` must answer. Both fail fast with the exact
+   fix printed — the start command, or the `.env` line — because both would otherwise surface only
+   after a full `yarn coverage` run. Then `yarn coverage` at its 100% floor, then
+   `uv run --directory tests-integration pytest --cov` at *its* 100% floor
    (`tests-integration/pyproject.toml`'s `[tool.coverage.report] fail_under = 100`). No bypass
-   variable — a live-server test that silently no-oped when the server was down would pass on
-   every machine that forgot to start it.
+   variable — a live-server test that silently no-oped when the server was down, or when there was
+   no audio to send it, would pass on every machine that forgot to set it up. Setting the variable:
+   [`README.md`](../README.md), section 5.
 5. `yarn mutation` — 100% break threshold, read from Stryker's own JSON verdict
    (`reports/mutation/mutation.json`), not a percentage this hook configures. The hook applies
    Stryker's accounting, not a stricter one of its own: `Survived`, `NoCoverage`, `CompileError`
@@ -287,6 +292,15 @@ stops meaning what it says.
 `.env` is git-ignored and has never been committed — the ignore rule is already in the repo's
 first commit. `.env.example` is the committed template: copy it to `.env` and fill in real
 values, starting with `QODANA_TOKEN` for `./qodana.sh`.
+
+Not everything in `.env` is a secret, and that is deliberate: `WHISPER_SAMPLE_WAV` (gate 4's
+speech sample, see [`README.md`](../README.md) section 5) is just a filesystem path. It lives here
+because the *other* rule it has to satisfy is the same one — no machine-specific absolute path in a
+tracked file — and a second git-ignored config file would mean two places to look, two things to
+document, and one of them forgotten on the next machine. Consumers read it the same way
+`QODANA_TOKEN` is read: process environment first, then this file. `pre-push` extracts just that
+one key in a subshell rather than sourcing `.env` in place, so `QODANA_TOKEN` is not exported into
+vitest, uv, pytest, or the Qodana container as a side effect of needing a WAV path.
 
 `pre-commit`'s secret scan runs over staged file paths and the added lines of the staged diff —
 not the whole working tree, and not removed lines. Its value patterns were deliberately narrowed to
