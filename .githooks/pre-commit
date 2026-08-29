@@ -115,14 +115,8 @@ SKIP_PATH='(^|/)(semgrep|\.gitnexus|\.stryker-tmp|node_modules)/'
 
 # High-entropy formats only. A placeholder (all-x, ${VAR}, empty) must never
 # match, or the guard gets disabled by the first false positive.
-#
-# Deliberately absent from this list, and why: hf_… (HuggingFace) — models
-# come from whisper.cpp's download-ggml-model.sh, which needs no auth; AKIA…
-# (AWS), mongodb://, postgres://, redis(s):// — this project has no database,
-# no cloud account and no queue; sk-… (OpenAI-style) — the whole point of this
-# repo is that inference is LOCAL, there is no cloud LLM key to leak. Carrying
-# patterns for services this repo cannot reach doesn't make the guard safer,
-# it just adds surface for a false positive.
+# A pattern for a service this repo cannot reach adds false-positive surface,
+# not safety.
 SECRET_VALUE='-----BEGIN [A-Z ]*PRIVATE KEY-----'
 # credential URL: `https://<userinfo>@host` — the shape of an authenticated
 # npm/yarn registry (`registry "https://<user>:<token>@host/"` in .npmrc/.yarnrc)

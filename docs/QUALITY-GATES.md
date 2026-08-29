@@ -293,19 +293,13 @@ stops meaning what it says.
 first commit. `.env.example` is the committed template: copy it to `.env` and fill in real
 values, starting with `QODANA_TOKEN` for `./qodana.sh`.
 
-Not everything in `.env` is a secret, and that is deliberate: `WHISPER_SAMPLE_WAV` (gate 4's
-speech sample, see [`README.md`](../README.md) section 5) is just a filesystem path. It lives here
-because the *other* rule it has to satisfy is the same one — no machine-specific absolute path in a
-tracked file — and a second git-ignored config file would mean two places to look, two things to
-document, and one of them forgotten on the next machine. Consumers read it the same way
-`QODANA_TOKEN` is read: process environment first, then this file. `pre-push` extracts just that
-one key in a subshell rather than sourcing `.env` in place, so `QODANA_TOKEN` is not exported into
-vitest, uv, pytest, or the Qodana container as a side effect of needing a WAV path.
+`.env` also carries `WHISPER_SAMPLE_WAV` (gate 4's speech sample, [`README.md`](../README.md)
+section 5), which is no secret — a path, kept out of tracked files by the rule that keeps every
+machine-specific path out of them. It resolves like `QODANA_TOKEN`: process environment first, then
+this file. `pre-push` extracts that one key in a subshell instead of sourcing `.env`, so
+`QODANA_TOKEN` never reaches vitest, uv, pytest or the Qodana container.
 
 `pre-commit`'s secret scan runs over staged file paths and the added lines of the staged diff —
-not the whole working tree, and not removed lines. Its value patterns were deliberately narrowed to
-what *this* project can actually leak: npm/yarn registry tokens, a Qodana token, PEM key material,
-and credential-bearing URLs (`user:pass@host`). The AWS-key, OpenAI-key, and database-connection-
-string patterns that ship in generic secret-scanner rulesets were removed — this repo has no cloud
-credentials and no database, so those patterns only ever fire on noise (test fixtures, unrelated
-hex strings) and train people to skim past a real hit.
+not the whole working tree, and not removed lines. Its value patterns cover what *this* project can
+actually leak: npm/yarn registry tokens, a Qodana token, PEM key material, and credential-bearing
+URLs (`user:pass@host`).
