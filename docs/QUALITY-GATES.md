@@ -231,7 +231,16 @@ run in this order (the hook's own `[N/6]` progress lines match this numbering):
    `SKIP_QODANA=1`.
 
 **`post-commit`** — non-blocking by construction (the commit object already exists by the time it
-runs); used for a local reminder, not a gate.
+runs), so it is housekeeping, not a gate. It re-indexes the repo with GitNexus so the code graph
+stays fresh without a manual `analyze`, and every path is guarded so the hook always exits 0.
+`GITNEXUS_SKIP=1` turns it off.
+
+The generated GitNexus block in `AGENTS.md` and `CLAUDE.md` must not carry the volatile file/symbol
+counts: they change on every reindex, so a commit would leave the working tree dirty and the next
+`git add -A` would sweep the churn back in. `.gitnexusrc` at the repo root sets `"noStats": true`,
+which applies to *every* invocation — the hook, a bare `gitnexus analyze`, the MCP server — and
+GitNexus config can only turn stats off, never force them back on. The hook also passes
+`--no-stats` explicitly, so it still behaves if that file is ever removed.
 
 ### Bypassing a gate
 

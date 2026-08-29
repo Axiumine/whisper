@@ -132,6 +132,7 @@ cannot build for `sm_120`; the NVIDIA `debian13` repo is required.
 | `semgrep/` | vendored offline Semgrep ruleset |
 | `.semgrepignore` | target list for the Semgrep gate — replaces Semgrep's built-in default so `tests/` is scanned; see `semgrep/README.md` |
 | `.githooks/` | commit-msg, pre-commit, pre-push, post-commit — see `docs/QUALITY-GATES.md` |
+| `.gitnexusrc` | GitNexus analyze defaults — `noStats` keeps volatile counts out of `AGENTS.md`/`CLAUDE.md` |
 
 `.githooks/` is wired in by `yarn install` (the `prepare` script runs `git config core.hooksPath
 .githooks`); the same command re-enables the hooks by hand if they were ever pointed elsewhere.
