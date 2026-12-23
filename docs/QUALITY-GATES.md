@@ -205,16 +205,19 @@ GitNexus config can only turn stats off, never force them back on. The hook also
 ## CI
 
 [`.github/workflows/gates.yml`](../.github/workflows/gates.yml) runs on every pull request into
-`main`, one job per gate, on GitHub-hosted `ubuntu-24.04` runners.
+`main`, one job per gate, on GitHub-hosted `ubuntu-24.04` runners. The jobs form one chain, cheapest
+first, in the order of the table: the first failure stops the run.
+[`.github/workflows/qodana.yml`](../.github/workflows/qodana.yml) runs Qodana on a release tag `v*`
+only, never on a pull request.
 
 | job | what it runs | threshold |
 |---|---|---|
-| `semgrep` | the pinned semgrep image on the vendored rules, offline | any finding fails |
 | `trivy` | the pinned trivy image on `yarn.lock` and `tests-integration/uv.lock`, dev dependencies included | HIGH, CRITICAL |
+| `semgrep` | the pinned semgrep image on the vendored rules, offline | any finding fails |
 | `coverage` | `yarn coverage` | 100% lines, branches, functions, statements |
 | `integration` | `uv run --directory tests-integration pytest --cov` against a live `whisper-server` | 100% lines and branches |
 | `mutation` | `yarn mutation`, then `node scripts/mutation-verdict.mjs` | no surviving, uncovered or erroring mutant |
-| `qodana` | `yarn coverage`, then a full Qodana scan | `qodana.yaml` |
+| `qodana` (release tag) | `yarn coverage`, then a full Qodana scan | `qodana.yaml` |
 
 - **Semgrep.** Target selection comes from the project-root `.semgrepignore`, which exists to *undo*
   part of Semgrep's built-in default: that default skips any directory named `test/`, `tests/` or
@@ -234,9 +237,8 @@ GitNexus config can only turn stats off, never force them back on. The hook also
   `CompileError` and `RuntimeError` fail, a `Timeout` counts as *detected* (the mutant hung the
   suite, so it was caught) and an `Ignored` mutant — a reasoned `// Stryker disable`, see the
   register above — is excluded from the score. An empty scored population fails too.
-- **Qodana.** Needs the `QODANA_TOKEN` repository secret, and fails without it. It is skipped on a
-  pull request from a fork, which gets no secrets: to scan such a change, push its branch to this
-  repository and open the pull request from there.
+- **Qodana.** Needs the `QODANA_TOKEN` repository secret, and fails without it. It scans the tagged
+  commit, so a finding shows up at release time, after the merge.
 
 ### Bypassing a gate
 

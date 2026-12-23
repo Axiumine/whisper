@@ -2,8 +2,8 @@
 # qodana.sh — wrapper around `qodana scan`: loads the token, regenerates coverage,
 # then launches the scan passing through every argument it received
 # For a manual run from a terminal, with or without arguments such as
-# `--results-dir .qodana/results`. CI does not use it: the `qodana` job of
-# .github/workflows/gates.yml runs the scan with the Qodana action.
+# `--results-dir .qodana/results`. CI does not use it: on a release tag,
+# .github/workflows/qodana.yml runs the scan with the Qodana action.
 #
 # The actual GATE lives in CI, not here: this script has to be able to produce
 # a report even with a red suite or coverage under threshold, because a manual scan

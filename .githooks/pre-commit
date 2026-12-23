@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pre-commit — secret guard, then the lockfile and typecheck gates. Kept light on
-# purpose: coverage, Qodana and the other slow gates run in CI on every pull
-# request (.github/workflows/gates.yml).
+# purpose: the slow gates run in CI, coverage and the others on every pull request
+# (.github/workflows/gates.yml), Qodana on a release tag (qodana.yml).
 #
 # Installed as a per-repo copy (not a symlink: nothing else can move out from
 # under it). `git config core.hooksPath .githooks` is already set, and
@@ -410,8 +410,8 @@ fi
 # Gate 4 — typecheck. `tsc --noEmit` (strict) catches the one failure coverage
 # cannot see — a type error in a branch no test happens to exercise yet.
 #
-# Coverage, mutation and Qodana are NOT run here: they are CI jobs on every pull
-# request (.github/workflows/gates.yml).
+# Coverage, mutation and Qodana are NOT run here: they are CI jobs
+# (.github/workflows/gates.yml and qodana.yml).
 #
 # Caveat: tsc sees the working tree, not the staged snapshot. With unstaged edits
 # in flight, what is checked is not exactly what is committed. Stashing inside a

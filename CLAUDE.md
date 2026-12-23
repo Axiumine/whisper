@@ -135,16 +135,17 @@ cannot build for `sm_120`; the NVIDIA `debian13` repo is required.
 | `semgrep/` | vendored offline Semgrep ruleset |
 | `.semgrepignore` | target list for the Semgrep gate — replaces Semgrep's built-in default so `tests/` is scanned; see `semgrep/README.md` |
 | `.githooks/` | commit-msg, pre-commit, pre-push, post-commit — see `docs/QUALITY-GATES.md` |
-| `.github/workflows/gates.yml` | the slow gates, on every pull request into `main` |
+| `.github/workflows/gates.yml` | the slow gates, chained, on every pull request into `main` |
+| `.github/workflows/qodana.yml` | Qodana, on a `v*` tag only |
 | `scripts/mutation-verdict.mjs` | reads Stryker's JSON report; the verdict of the CI mutation gate |
 | `.gitnexusrc` | GitNexus analyze defaults — `noStats` keeps volatile counts out of `AGENTS.md`/`CLAUDE.md` |
 
 `.githooks/` is wired in by `yarn install` (the `prepare` script runs `git config core.hooksPath
 .githooks`); the same command re-enables the hooks by hand if they were ever pointed elsewhere.
 Both hooks are deliberately light: `pre-commit` runs the secret/lockfile guards and `tsc`,
-`pre-push` runs `tsc` and ruff. Coverage, mutation, Semgrep, Trivy, Qodana and the live-backend
-tests run in CI on every pull request (`.github/workflows/gates.yml`) — do not move them back into a
-hook. Details in `docs/QUALITY-GATES.md`.
+`pre-push` runs `tsc` and ruff. Trivy, Semgrep, coverage, the live-backend tests and mutation run in
+CI on every pull request (`.github/workflows/gates.yml`); Qodana runs on a `v*` tag only
+(`qodana.yml`). Do not move any of them back into a hook. Details in `docs/QUALITY-GATES.md`.
 
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence

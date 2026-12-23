@@ -3,9 +3,10 @@
 #   1. typecheck — tsc --noEmit
 #   2. ruff      — check + format --check for the Python integration suite
 #
-# Kept light on purpose (about a minute at most). Semgrep, Trivy, coverage, the
-# live whisper-server suite, mutation testing and Qodana run in CI on every pull
-# request: .github/workflows/gates.yml, described in docs/QUALITY-GATES.md.
+# Kept light on purpose (about a minute at most). Trivy, Semgrep, coverage, the
+# live whisper-server suite and mutation testing run in CI on every pull request
+# (.github/workflows/gates.yml), Qodana on a release tag (qodana.yml): see
+# docs/QUALITY-GATES.md.
 #
 # Ahead of both: node, yarn, node_modules and uv.
 #

@@ -172,9 +172,10 @@ The microphone is picked from the UI; to check the system sees it:
 ## 5. Testing & quality gates
 
 The git hooks run only the fast checks: secret and lockfile guards, the TypeScript typecheck and
-ruff. Everything slow runs in CI on every pull request into `main`
-([`.github/workflows/gates.yml`](.github/workflows/gates.yml)): 100% coverage, Stryker mutation
-testing, three static scanners, and a suite that talks to a real `whisper-server`. Full policy (why 100% and not less, what a bypass is actually
+ruff. Everything slow runs in CI. On every pull request into `main`
+([`.github/workflows/gates.yml`](.github/workflows/gates.yml)): Trivy, Semgrep, 100% coverage, a
+suite that talks to a real `whisper-server` and Stryker mutation testing, one after the other. On a
+release tag `v*` ([`.github/workflows/qodana.yml`](.github/workflows/qodana.yml)): Qodana. Full policy (why 100% and not less, what a bypass is actually
 for, what counts as an equivalent mutant) lives in
 [`docs/QUALITY-GATES.md`](docs/QUALITY-GATES.md); this section is the short version.
 

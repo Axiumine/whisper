@@ -21,7 +21,7 @@ profile:
 # and with a Docker tag as its value the CLI prints a warning ("has image value,
 # please use --image param"). Verified present locally: `docker images | grep qodana-js`.
 #
-# The `qodana` job of .github/workflows/gates.yml scans with this image.
+# The job of .github/workflows/qodana.yml (release tags) scans with this image.
 image: "jetbrains/qodana-js:2026.2"
 
 # The linter analyzes the sources exactly as the type-checker sees them: without

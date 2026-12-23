@@ -1,0 +1,50 @@
+name: Qodana
+
+# Qodana runs on a release tag only, never on a pull request. Image and thresholds: qodana.yaml.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  qodana:
+    name: qodana
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Require the Qodana token
+        env:
+          QODANA_TOKEN: ${{ secrets.QODANA_TOKEN }}
+        run: |
+          if [ -z "$QODANA_TOKEN" ]; then
+            echo '::error::The QODANA_TOKEN secret is not set for this repository, so the Qodana gate cannot run.'
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Node dependencies
+        uses: ./.github/actions/node-deps
+
+      # Qodana scores testCoverageThresholds from the report this writes under .qodana/code-coverage/.
+      - name: Tests and coverage
+        run: yarn coverage
+
+      # Image and thresholds: qodana.yaml. A full scan of the tagged commit.
+      - name: Qodana scan
+        uses: JetBrains/qodana-action@3e8d76ff0e0241618abd808682f426afe84bab3f # v2026.2.2
+        env:
+          QODANA_TOKEN: ${{ secrets.QODANA_TOKEN }}
+        with:
+          pr-mode: false
+          use-caches: false
+          upload-result: false
+          use-annotations: false
+          post-pr-comment: false
