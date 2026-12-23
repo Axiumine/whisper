@@ -21,9 +21,7 @@ profile:
 # and with a Docker tag as its value the CLI prints a warning ("has image value,
 # please use --image param"). Verified present locally: `docker images | grep qodana-js`.
 #
-# .githooks/pre-commit and .githooks/pre-push read this line with
-# `grep -oE 'jetbrains/qodana-js:[0-9][0-9.]*'` to know which image to require
-# present before launching the scan — the string must appear here literally.
+# The `qodana` job of .github/workflows/gates.yml scans with this image.
 image: "jetbrains/qodana-js:2026.2"
 
 # The linter analyzes the sources exactly as the type-checker sees them: without
@@ -43,9 +41,9 @@ bootstrap: |
 #   coverage      — `vitest --coverage`'s default folder when reportsDirectory isn't
 #                   set elsewhere; redundant here with .qodana/code-coverage but kept
 #                   as a safety net in case that configuration changes.
-#   tests-integration — separate Python suite (see .githooks/pre-push) that talks to a
+#   tests-integration — separate Python suite (the `integration` CI job) that talks to a
 #                   real whisper-server, not to the mocks in tests/integration/: qodana-js
-#                   has nothing to say about Python code, the gate on that suite is ruff.
+#                   has nothing to say about Python code, the gates on that suite are ruff and pytest.
 #   .venv         — the virtual environment uv creates for tests-integration/ above:
 #                   third-party dependencies installed in there, not our code.
 exclude:

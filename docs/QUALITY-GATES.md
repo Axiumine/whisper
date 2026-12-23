@@ -1,7 +1,7 @@
 # Quality gates
 
-This is the doc the hooks point at when they block a commit or a push. If a gate just failed you,
-the relevant section below says what it proves and what to do about it. Short version lives in
+This is the doc for the git hooks and the CI gates. If a hook or a CI job just failed you, the
+relevant section below says what it proves and what to do about it. Short version lives in
 [`README.md`](../README.md), section 5; this is the long version.
 
 ## Stack
@@ -39,7 +39,7 @@ the relevant section below says what it proves and what to do about it. Short ve
   gate vacuous (48 of 305 yarn packages scanned, 1 of 14 Python ones).
 - **`tests-integration/`** — a separate suite, not vitest: `uv` + `ruff` + `pytest`, testing the
   real `whisper-server` HTTP contract instead of a fake. `tests-integration/uv.lock` is committed
-  and is what both the pre-commit foreign-registry check and the pre-push Trivy gate read.
+  and is what both the pre-commit foreign-registry check and the CI Trivy gate read.
 
 ## Commands
 
@@ -144,13 +144,15 @@ had no observable effect at all.
 hooks are on by default for anyone who installs the project. Run `yarn install` again to
 re-enable them if `core.hooksPath` was ever pointed elsewhere by hand.
 
+The hooks are kept light on purpose, about a minute at most: no test suite, scanner, container or
+build. Those run in [CI](#ci).
+
 **`commit-msg`** — enforces the commit message convention (Conventional Commits style: `feat:`,
 `fix:`, `docs:`, …, matching this repo's own history). No bypass variable; `--no-verify` skips it
 like any hook.
 
-**`pre-commit`** — local, runs on every commit. The first eight checks are cheap and read only the
-working tree or the staged index; the last (Qodana) needs Docker and a cloud token, so
-"local" stops applying at that point:
+**`pre-commit`** — local, runs on every commit. Checks 0-3b are cheap and read only the working
+tree or the staged index:
 
 0. A working-tree `.env`/`.env.*` value split across two physical lines (dotenv truncates it
    silently and turns the orphan tail into a junk variable) — no bypass.
@@ -172,68 +174,21 @@ working tree or the staged index; the last (Qodana) needs Docker and a cloud tok
    `.gitignore` is the primary defence; this is the backstop for the failure that actually
    happened — `coverage/` ignored the *directory*, coverage.py writes a *file* named `.coverage`,
    and a 53 KB SQLite database went into a commit unnoticed. No bypass.
-3b. A staged file that **also** has unstaged edits on top. This is a soundness guard for checks
-   4-6, not a style rule: they read the working tree while `git commit` records the index, so
-   when those differ a green run certifies a tree the commit will not contain. To commit a
-   subset and keep the gates meaningful, make the two equal for the duration:
+3b. A staged file that **also** has unstaged edits on top. This is a soundness guard for check 4,
+   not a style rule: it reads the working tree while `git commit` records the index, so when those
+   differ a green run certifies a tree the commit will not contain. To commit a subset and keep
+   the gate meaningful, make the two equal for the duration:
    `git stash push --keep-index && git commit && git stash pop`. No bypass.
 4. `tsc --noEmit` (strict). No bypass.
-5. `yarn coverage` — 100% lines/branches/functions/statements. No bypass.
-6. Qodana (`./qodana.sh`, `SKIP_TESTS=1` to reuse the coverage report gate 5 just wrote). Bypass:
-   `SKIP_QODANA=1`.
 
-Checks 0-5 (3a and 3b included) have no bypass variable of their own; `git commit --no-verify`
-skips the whole hook (including check 6) the same way it skips any hook.
+No check has a bypass variable of its own; `git commit --no-verify` skips the whole hook the same
+way it skips any hook.
 
-> **Known scope limit — Qodana does not see the files a commit adds.** Measured on this repo with
-> one file held byte-identical across three states: untracked → not scanned; staged in the index
-> but not committed → still not scanned; committed → flagged `Hardcoded passwords`, Critical.
-> Qodana analyses the committed tree, so at `pre-commit` time check 6 can only speak for files
-> that were **already** tracked. A brand-new file is first scanned by `pre-push` gate 6, which is
-> still before anything leaves the machine — that is the safety net, and it is why gate 6 is
-> duplicated at push instead of being trusted once at commit. Do not read a green pre-commit
-> Qodana as coverage of the files that commit introduces. (This is how the credential-URL example
-> inside `.githooks/pre-commit` itself went unflagged through many scans and then fired the moment
-> the hooks were first committed.)
+**`pre-push`** — two gates, once per push:
 
-**`pre-push`** — the full gate, once per push, before anything leaves the machine, six gates
-run in this order (the hook's own `[N/6]` progress lines match this numbering):
-
-1. Semgrep (SAST, vendored rules under `semgrep/`, offline). Runs first — cheapest of the six.
-   Target selection comes from the project-root `.semgrepignore`, which exists to *undo* part of
-   Semgrep's built-in default: that default skips any directory named `test/`, `tests/` or
-   `testsuite/` before a rule's own `paths:` is consulted, which silently exempted the whole
-   `tests/` tree. The file restates the rest of the built-in list verbatim, because its presence
-   replaces that list rather than extending it — an empty file would scan `.git/` and
-   `node_modules/` instead. Details in `semgrep/README.md`, "Closed gap". Bypass:
-   `SKIP_SEMGREP=1`.
-2. Trivy (dependency advisories, HIGH/CRITICAL, read from `yarn.lock` and
-   `tests-integration/uv.lock`). Bypass: `SKIP_TRIVY=1`.
-3. Lint: `tsc --noEmit`, then — for the Python integration suite —
-   `uv run --directory tests-integration ruff check .` and `ruff format --check .`. No bypass
-   variable for either half.
-4. One combined gate, two probes then two suites. The probes: `WHISPER_SAMPLE_WAV` must resolve to
-   a readable file (the speech sample the `live` tests POST — resolved from the process
-   environment first, then from the git-ignored `.env`, the same order `qodana.sh` uses for
-   `QODANA_TOKEN`), and a TCP probe of `127.0.0.1:8081` must answer. Both fail fast with the exact
-   fix printed — the start command, or the `.env` line — because both would otherwise surface only
-   after a full `yarn coverage` run. Then `yarn coverage` at its 100% floor, then
-   `uv run --directory tests-integration pytest --cov` at *its* 100% floor
-   (`tests-integration/pyproject.toml`'s `[tool.coverage.report] fail_under = 100`). No bypass
-   variable — a live-server test that silently no-oped when the server was down, or when there was
-   no audio to send it, would pass on every machine that forgot to set it up. Setting the variable:
-   [`README.md`](../README.md), section 5.
-5. `yarn mutation` — 100% break threshold, read from Stryker's own JSON verdict
-   (`reports/mutation/mutation.json`), not a percentage this hook configures. The hook applies
-   Stryker's accounting, not a stricter one of its own: `Survived`, `NoCoverage`, `CompileError`
-   and `RuntimeError` block, while a `Timeout` counts as *detected* (the mutant hung the suite, so
-   it was caught) and an `Ignored` mutant — a reasoned `// Stryker disable`, see the register
-   below — is excluded from the score entirely. This tree currently has 5 timeouts and 6 ignored
-   mutants and still scores 100.00%. An empty scored population blocks like a real survivor, so a
-   missing or all-ignored report cannot pass. Bypass: `SKIP_MUTATION=1`.
-6. Qodana (`./qodana.sh`, `SKIP_TESTS=1` to reuse the coverage report gate 4 just wrote). Also the
-   only gate that ever runs on the merge commit — see the hook's own comment on why. Bypass:
-   `SKIP_QODANA=1`.
+1. `tsc --noEmit`.
+2. For the Python integration suite, `uv run --directory tests-integration ruff check .` and
+   `ruff format --check .`.
 
 **`post-commit`** — non-blocking by construction (the commit object already exists by the time it
 runs), so it is housekeeping, not a gate. It re-indexes the repo with GitNexus so the code graph
@@ -247,17 +202,49 @@ which applies to *every* invocation — the hook, a bare `gitnexus analyze`, the
 GitNexus config can only turn stats off, never force them back on. The hook also passes
 `--no-stats` explicitly, so it still behaves if that file is ever removed.
 
+## CI
+
+[`.github/workflows/gates.yml`](../.github/workflows/gates.yml) runs on every pull request into
+`main`, one job per gate. It runs on the self-hosted runners, and on GitHub-hosted ones for a pull
+request from a fork.
+
+| job | what it runs | threshold |
+|---|---|---|
+| `semgrep` | the pinned semgrep image on the vendored rules, offline | any finding fails |
+| `trivy` | the pinned trivy image on `yarn.lock` and `tests-integration/uv.lock`, dev dependencies included | HIGH, CRITICAL |
+| `coverage` | `yarn coverage` | 100% lines, branches, functions, statements |
+| `integration` | `uv run --directory tests-integration pytest --cov` against a live `whisper-server` | 100% lines and branches |
+| `mutation` | `yarn mutation`, then `node scripts/mutation-verdict.mjs` | no surviving, uncovered or erroring mutant |
+| `qodana` | `yarn coverage`, then a full Qodana scan | `qodana.yaml` |
+
+- **Semgrep.** Target selection comes from the project-root `.semgrepignore`, which exists to *undo*
+  part of Semgrep's built-in default: that default skips any directory named `test/`, `tests/` or
+  `testsuite/` before a rule's own `paths:` is consulted, which silently exempted the whole `tests/`
+  tree. The file restates the rest of the built-in list verbatim, because its presence replaces that
+  list rather than extending it — an empty file would scan `.git/` and `node_modules/` instead.
+  Details in `semgrep/README.md`, "Closed gap".
+- **Trivy.** The advisory database updates by itself: a tree that is clean today can go red tomorrow
+  with no commit in between. That is the gate working. Fix by upgrading the dependency; only when no
+  upgrade exists, a dated, reasoned `.trivyignore` line for that one CVE.
+- **Integration.** `whisper-server` comes from the official whisper.cpp container image, pinned by
+  digest: CPU build, `ggml-base.en` model, `samples/jfk.wav`. The suite checks the HTTP contract,
+  not the quality of the transcription. The GPU build and the `large-v3-turbo` model are **not**
+  exercised in CI.
+- **Mutation.** The verdict comes from Stryker's own JSON report
+  (`reports/mutation/mutation.json`), not from a percentage: `Survived`, `NoCoverage`,
+  `CompileError` and `RuntimeError` fail, a `Timeout` counts as *detected* (the mutant hung the
+  suite, so it was caught) and an `Ignored` mutant — a reasoned `// Stryker disable`, see the
+  register above — is excluded from the score. An empty scored population fails too.
+- **Qodana.** Needs the `QODANA_TOKEN` repository secret, and fails without it. It is skipped on a
+  pull request from a fork, which gets no secrets: to scan such a change, push its branch to this
+  repository and open the pull request from there.
+
 ### Bypassing a gate
 
-`SKIP_QODANA`, `SKIP_SEMGREP`, `SKIP_TRIVY`, `SKIP_MUTATION`, and `--no-verify` all exist for the
-same one reason: **an infrastructure outage** — Docker isn't running, the Semgrep binary isn't on
-this machine, Trivy's vulnerability DB can't be fetched with no network, Stryker hangs or OOMs on a
-particular box. They exist so a real outage doesn't block work indefinitely.
-
-They do not exist to get past a real finding. A bypass used because a gate is *right* — the
-mutation score genuinely dropped, Semgrep genuinely found something — just moves the same problem
-to whoever reviews or pulls the branch next, with less context than the person who just saw it
-fail. If a gate is red for a reason, fix the reason.
+`git commit --no-verify` and `git push --no-verify` skip a hook. They exist for an infrastructure
+outage, never to get past a real finding: a bypass used because a gate is *right* just moves the same
+problem to whoever reviews or pulls the branch next, with less context than the person who just saw
+it fail. If a gate is red for a reason, fix the reason. No CI job has a skip switch.
 
 ### A gate that passed vacuously, once
 
@@ -266,7 +253,7 @@ Worth remembering as a cautionary case: `ruff.toml`'s `extend-exclude` originall
 matches a directory of that name at *any* depth, not just at the repo root. That silently excluded
 `tests-integration/src` and `tests-integration/tests` too, which is the entire Python tree this
 project has — so `ruff check .` and `ruff format --check .` both walked zero files and printed "All
-checks passed!", and gate 3 above was green for a reason that had nothing to do with the code being
+checks passed!", and the ruff gate was green for a reason that had nothing to do with the code being
 clean. Anchoring the patterns with a leading `/` (`/src`, `/tests`) fixed it. The lesson generalizes
 past this one file: a gate that can be pointed at an empty file set is a gate that can pass having
 checked nothing, and "green" and "clean" are not the same claim unless something has confirmed the
@@ -275,12 +262,11 @@ gate actually looked at the files it was meant to.
 ## The live-backend rule
 
 `tests-integration/` talks to a real `whisper-server` on `127.0.0.1:8081` — no mock, no recorded
-fixture. If nothing is listening on `:8081`, `pre-push` blocks and names the start command (see
-[`CLAUDE.md`](../CLAUDE.md)) instead of skipping the suite.
+fixture. If nothing is listening, the suite fails and names the start command (see
+[`CLAUDE.md`](../CLAUDE.md)) instead of skipping.
 
-The honest trade-off: this costs a running server on every single push, on every machine that
-pushes, indefinitely — including CI, if this repo ever grows one. A skip-when-absent version would
-be far more convenient and would also be worthless the day it matters, because "the HTTP contract
+The honest trade-off: this costs a running server on every run, the CI job included (it starts its
+own). A skip-when-absent version would be far more convenient and would also be worthless the day it matters, because "the HTTP contract
 against the real binary" is exactly the thing a mocked test cannot verify — a `multipart/form-data`
 field the server actually expects, a status code it actually returns, a response shape it actually
 sends. Those drift silently in a mock and get caught for free against the real thing. The user's
@@ -293,11 +279,10 @@ stops meaning what it says.
 first commit. `.env.example` is the committed template: copy it to `.env` and fill in real
 values, starting with `QODANA_TOKEN` for `./qodana.sh`.
 
-`.env` also carries `WHISPER_SAMPLE_WAV` (gate 4's speech sample, [`README.md`](../README.md)
+`.env` also carries `WHISPER_SAMPLE_WAV` (the integration suite's speech sample, [`README.md`](../README.md)
 section 5), which is no secret — a path, kept out of tracked files by the rule that keeps every
-machine-specific path out of them. It resolves like `QODANA_TOKEN`: process environment first, then
-this file. `pre-push` extracts that one key in a subshell instead of sourcing `.env`, so
-`QODANA_TOKEN` never reaches vitest, uv, pytest or the Qodana container.
+machine-specific path out of them. A manual run of the suite reads it with
+`uv run --env-file ../.env`; no hook reads it.
 
 `pre-commit`'s secret scan runs over staged file paths and the added lines of the staged diff —
 not the whole working tree, and not removed lines. Its value patterns cover what *this* project can

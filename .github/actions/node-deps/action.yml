@@ -1,0 +1,24 @@
+name: Node dependencies
+description: Pinned Node and Yarn classic, then an install from yarn.lock.
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: 26.13.1
+        package-manager-cache: false
+
+    # yarn.lock is a v1 lockfile. Yarn and its cache live in this job's temp folder: the runners are
+    # shared, so nothing is installed globally and no two jobs write the same cache.
+    - name: Install Yarn
+      shell: bash
+      run: |
+        npm install --global --prefix "$RUNNER_TEMP/yarn" yarn@1.22.22
+        echo "$RUNNER_TEMP/yarn/bin" >> "$GITHUB_PATH"
+        echo "YARN_CACHE_FOLDER=$RUNNER_TEMP/yarn-cache" >> "$GITHUB_ENV"
+
+    - name: Install dependencies
+      shell: bash
+      run: yarn install --frozen-lockfile

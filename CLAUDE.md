@@ -57,10 +57,10 @@ never run.
 Sample WAV for `tests-integration/`'s `live` tests (real speech, 16 kHz mono):
 `/path/to/workdir/whisper.cpp/samples/jfk.wav`. `WHISPER_SAMPLE_WAV` must point at it; the real
 path is in `CLAUDE.local.md`. It belongs in the git-ignored root `.env` (`WHISPER_SAMPLE_WAV=…`,
-documented in `.env.example`), which is where `pre-push` reads it from when the process environment
-doesn't already have it — a shell-profile `export` alone does *not* reach a push driven from a tool
-call, because that shell is non-interactive and skips `~/.bashrc`. `conftest.py` fails, never
-skips, when the file is missing, and `pre-push` blocks on it before running any suite.
+documented in `.env.example`), which a manual run reads with `uv run --env-file ../.env` — a
+shell-profile `export` alone does *not* reach a tool call, because that shell is non-interactive and
+skips `~/.bashrc`. `conftest.py` fails, never skips, when the file is missing. The hooks do not run
+this suite: CI does.
 
 Environment facts already verified: Debian 13 (trixie), NVIDIA RTX PRO 4000 Blackwell (`sm_120`,
 driver 590.x), `cmake`/`g++`/`node`/`yarn` present. Debian's `nvidia-cuda-toolkit` is 12.4 and
@@ -87,8 +87,8 @@ cannot build for `sm_120`; the NVIDIA `debian13` repo is required.
 - **Coverage and mutation are 100% and never lowered.** A red gate is fixed with a test, a deleted
   dead branch, or (only for a provably equivalent mutant) a documented Stryker disable comment —
   never by editing a threshold. Policy and the equivalent-mutant rule: `docs/QUALITY-GATES.md`.
-- **The live-backend suite never skips.** `tests-integration/` needs a real `whisper-server` on
-  `:8081`; if it's not listening, the gate blocks rather than passing silently.
+- **The live-backend suite never skips.** `tests-integration/` needs a real `whisper-server` (`:8081`,
+  or `WHISPER_SERVER_URL`); if it's not listening, the suite fails rather than passing silently.
 - **`yarn.lock` is the only lockfile.** `package-lock.json` was deleted — install with `yarn`, not
   `npm`, and don't let one reappear.
 - **`yarn.lock` resolves against the public registry, always.** This machine installs through a
@@ -135,13 +135,16 @@ cannot build for `sm_120`; the NVIDIA `debian13` repo is required.
 | `semgrep/` | vendored offline Semgrep ruleset |
 | `.semgrepignore` | target list for the Semgrep gate — replaces Semgrep's built-in default so `tests/` is scanned; see `semgrep/README.md` |
 | `.githooks/` | commit-msg, pre-commit, pre-push, post-commit — see `docs/QUALITY-GATES.md` |
+| `.github/workflows/gates.yml` | the slow gates, on every pull request into `main` |
+| `scripts/mutation-verdict.mjs` | reads Stryker's JSON report; the verdict of the CI mutation gate |
 | `.gitnexusrc` | GitNexus analyze defaults — `noStats` keeps volatile counts out of `AGENTS.md`/`CLAUDE.md` |
 
 `.githooks/` is wired in by `yarn install` (the `prepare` script runs `git config core.hooksPath
 .githooks`); the same command re-enables the hooks by hand if they were ever pointed elsewhere.
-`pre-commit` gates the fast/local checks, `pre-push` gates the full suite including coverage,
-mutation, the scanners, and the live-backend tests — details and bypass env vars in
-`docs/QUALITY-GATES.md`.
+Both hooks are deliberately light: `pre-commit` runs the secret/lockfile guards and `tsc`,
+`pre-push` runs `tsc` and ruff. Coverage, mutation, Semgrep, Trivy, Qodana and the live-backend
+tests run in CI on every pull request (`.github/workflows/gates.yml`) — do not move them back into a
+hook. Details in `docs/QUALITY-GATES.md`.
 
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence

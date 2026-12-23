@@ -14,5 +14,5 @@
 #   CVE-XXXX-YYYYY
 #
 # No exceptions currently present: no scan has yet shown one to be necessary. If
-# `./qodana.sh` or the pre-push hook flags a HIGH/CRITICAL CVE with no upgrade available,
+# `./qodana.sh` or the CI trivy job flags a HIGH/CRITICAL CVE with no upgrade available,
 # the entry goes here with its justification — not silenced somewhere else.

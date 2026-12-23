@@ -171,9 +171,10 @@ The microphone is picked from the UI; to check the system sees it:
 
 ## 5. Testing & quality gates
 
-Every change goes through the same pipeline the git hooks run: TypeScript, two vitest projects,
-100% coverage, Stryker mutation testing, three static scanners, and — only on push — a suite that
-talks to a real `whisper-server`. Full policy (why 100% and not less, what a bypass is actually
+The git hooks run only the fast checks: secret and lockfile guards, the TypeScript typecheck and
+ruff. Everything slow runs in CI on every pull request into `main`
+([`.github/workflows/gates.yml`](.github/workflows/gates.yml)): 100% coverage, Stryker mutation
+testing, three static scanners, and a suite that talks to a real `whisper-server`. Full policy (why 100% and not less, what a bypass is actually
 for, what counts as an equivalent mutant) lives in
 [`docs/QUALITY-GATES.md`](docs/QUALITY-GATES.md); this section is the short version.
 
@@ -204,7 +205,7 @@ uv run ruff format --check .
 uv run --env-file ../.env pytest --cov
 ```
 
-It needs two things and blocks on either, because it **never skips** — a live-server test that
+It needs two things and fails on either, because it **never skips** — a live-server test that
 quietly no-ops would pass on every machine that forgot to set it up:
 
 1. `whisper-server` listening on `:8081` (start command in [`CLAUDE.md`](CLAUDE.md)).
@@ -212,17 +213,17 @@ quietly no-ops would pass on every machine that forgot to set it up:
    to the server to assert real text comes back — see [Configuring the live-test sample
    WAV](#configuring-the-live-test-sample-wav) just below.
 
-If either is missing, `pre-push` says so before running any suite, and there is no `SKIP_` variable
-for this gate.
+CI provides both from the official whisper.cpp container image (CPU build, `ggml-base.en` model,
+`samples/jfk.wav`), so no hook needs a running server.
 
 Static analysis runs alongside: Qodana (`./qodana.sh`), Semgrep (a vendored offline ruleset), and
 Trivy (dependency advisories).
 
 `yarn install` runs the `prepare` script, which points git at `.githooks/`
 (`git config core.hooksPath .githooks`) — hooks are on by default, and running `yarn install`
-again re-enables them if they were ever disabled. Hook order, the per-gate `SKIP_*` bypass
-variables, and the standing rule that a bypass is for an infrastructure outage and never for a
-finding: `docs/QUALITY-GATES.md`.
+again re-enables them if they were ever disabled. What each hook and each CI job runs, and the
+standing rule that a bypass is for an infrastructure outage and never for a finding:
+`docs/QUALITY-GATES.md`.
 
 ### Configuring the live-test sample WAV
 
@@ -241,11 +242,9 @@ Use an absolute path: the value is read literally, so a `~` will not expand. Any
 real speech works — the assertion is that the transcript comes back non-empty, not that it says
 anything in particular — but a file of silence will fail it.
 
-`pre-push` reads the process environment first and falls back to `.env`, so `WHISPER_SAMPLE_WAV=…
-git push` is a valid one-off and CI can pass the value as an ordinary environment variable with no
-`.env` at all. A by-hand `pytest` run gets it from the same file via `uv run --env-file ../.env`
-(shown above); exporting it in your shell profile works too, and then neither the flag nor the
-`.env` entry is needed.
+A by-hand `pytest` run gets it from that file via `uv run --env-file ../.env` (shown above);
+exporting it in your shell profile works too, and then neither the flag nor the `.env` entry is
+needed. CI passes the value as an ordinary environment variable, with no `.env` at all.
 
 ### Installing behind a private registry mirror
 
