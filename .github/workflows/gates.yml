@@ -1,0 +1,203 @@
+name: Gates
+
+# The slow quality gates. The git hooks stay light (.githooks/), so these run here, on every pull
+# request into main. Policy and thresholds: docs/QUALITY-GATES.md.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  semgrep:
+    name: semgrep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The image tag is read from semgrep/README.md, its one home. --network none: only the
+      # vendored rules, no registry.
+      - name: Semgrep, the vendored ruleset
+        run: |
+          set -euo pipefail
+          test -d semgrep
+          image="$(grep -oE 'semgrep/semgrep:[0-9][0-9.]*' semgrep/README.md | head -n 1)"
+          docker run --rm --network none -v "$PWD":/src:ro "$image" \
+            semgrep --config /src/semgrep --error --metrics=off --disable-version-check --quiet /src
+
+  trivy:
+    name: trivy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # --include-dev-deps: every package of this repo is a dev dependency. A missing lockfile
+      # would be an empty scan that passes, so both are checked first.
+      - name: Trivy, HIGH and CRITICAL advisories
+        run: |
+          set -euo pipefail
+          test -f yarn.lock
+          test -f tests-integration/uv.lock
+          docker run --rm \
+            -v "$PWD":/src:ro \
+            -v trivy-db-cache:/root/.cache/trivy \
+            aquasec/trivy:0.70.0 fs \
+            --db-repository ghcr.io/aquasecurity/trivy-db:2 \
+            --ignorefile /src/.trivyignore \
+            --scanners vuln \
+            --include-dev-deps \
+            --severity HIGH,CRITICAL \
+            --exit-code 1 \
+            --skip-version-check \
+            --skip-dirs '**/node_modules' \
+            --skip-dirs '**/.stryker-tmp' \
+            --skip-dirs '**/.qodana' \
+            --skip-dirs '**/dist' \
+            --skip-dirs '**/.venv' \
+            /src
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Node dependencies
+        uses: ./.github/actions/node-deps
+
+      # 100% lines, branches, functions and statements: vitest.config.ts.
+      - name: Tests and coverage
+        run: yarn coverage
+
+  integration:
+    name: integration (live whisper-server)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The official whisper.cpp image, CPU build. It ships the server, the ggml-base.en model and
+      # samples/jfk.wav. The suite checks the HTTP contract, not the quality of the transcription.
+      WHISPER_IMAGE: ghcr.io/ggml-org/whisper.cpp:main-978113305b2ead22249b881deafa131dc8884911@sha256:66ba01d1f09f4f830a806f1827fd28e981d0372160f3efcb422ee3d496108ddc
+      WHISPER_CONTAINER: whisper-gates-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.12.17
+          enable-cache: false
+
+      # The host port is picked by Docker.
+      - name: Start whisper-server
+        run: |
+          set -euo pipefail
+          docker run -d --name "$WHISPER_CONTAINER" -p 127.0.0.1::8081 "$WHISPER_IMAGE" \
+            'exec /app/build/bin/whisper-server -m /app/models/ggml-base.en.bin -l it -t 4 --host 0.0.0.0 --port 8081'
+          docker cp "$WHISPER_CONTAINER:/app/samples/jfk.wav" "$RUNNER_TEMP/jfk.wav"
+          address="$(docker port "$WHISPER_CONTAINER" 8081/tcp | head -n 1)"
+          for _ in $(seq 60); do
+            curl -s -o /dev/null "http://$address/" && break
+            sleep 1
+          done
+          curl -s -o /dev/null "http://$address/" || { docker logs "$WHISPER_CONTAINER"; exit 1; }
+          echo "WHISPER_SERVER_URL=http://$address" >> "$GITHUB_ENV"
+          echo "WHISPER_SAMPLE_WAV=$RUNNER_TEMP/jfk.wav" >> "$GITHUB_ENV"
+
+      # fail_under = 100, branch = true: tests-integration/pyproject.toml.
+      - name: Contract tests and coverage
+        run: uv run --directory tests-integration pytest --cov
+
+      - name: Stop whisper-server
+        if: always()
+        run: docker rm -f "$WHISPER_CONTAINER"
+
+  mutation:
+    name: mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Node dependencies
+        uses: ./.github/actions/node-deps
+
+      # The verdict is Stryker's JSON report, not its exit code.
+      - name: Mutation testing, 100% score
+        run: |
+          yarn mutation || true
+          node scripts/mutation-verdict.mjs
+
+  qodana:
+    name: qodana
+    # A pull request from a fork gets no secrets, and Qodana does not start without its token.
+    if: ${{ !github.event.pull_request.head.repo.fork }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Require the Qodana token
+        env:
+          QODANA_TOKEN: ${{ secrets.QODANA_TOKEN }}
+        run: |
+          if [ -z "$QODANA_TOKEN" ]; then
+            echo '::error::The QODANA_TOKEN secret is not set for this repository, so the Qodana gate cannot run.'
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Node dependencies
+        uses: ./.github/actions/node-deps
+
+      # Qodana scores testCoverageThresholds from the report this writes under .qodana/code-coverage/.
+      - name: Tests and coverage
+        run: yarn coverage
+
+      # On a rootless Docker daemon the runner's user is root inside the container and any other
+      # container user cannot write the results folder.
+      - name: Pick the Qodana container user
+        id: qodana-user
+        run: |
+          if docker info --format '{{.SecurityOptions}}' | grep -q 'name=rootless'; then
+            echo "args=--user 0:0" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Image and thresholds: qodana.yaml. A full scan, not only the files the pull request changes.
+      - name: Qodana scan
+        uses: JetBrains/qodana-action@3e8d76ff0e0241618abd808682f426afe84bab3f # v2026.2.2
+        env:
+          QODANA_TOKEN: ${{ secrets.QODANA_TOKEN }}
+        with:
+          args: ${{ steps.qodana-user.outputs.args }}
+          pr-mode: false
+          use-caches: false
+          upload-result: false
+          use-annotations: false
+          post-pr-comment: false

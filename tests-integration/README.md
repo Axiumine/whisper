@@ -79,12 +79,12 @@ cp .env.example .env    # first time only
 echo 'WHISPER_SAMPLE_WAV=/path/to/workdir/whisper.cpp/samples/jfk.wav' >> .env
 ```
 
-Absolute path — the value is read literally and a `~` will not expand. That
-one file then serves both callers: `.githooks/pre-push` reads the key out of
-it (process environment first, so CI can just export the variable), and a
-by-hand run picks it up with `uv run --env-file ../.env`. Exporting it in
-your shell profile instead works for the by-hand run and for a push from that
-same shell.
+Absolute path — the value is read literally and a `~` will not expand. A
+by-hand run picks it up with `uv run --env-file ../.env`; exporting it in your
+shell profile works too. CI (the `integration` job of
+`.github/workflows/gates.yml`) exports both variables itself, with a
+`whisper-server` it starts from the official whisper.cpp container image. The
+git hooks do not run this suite.
 
 ## Commands
 
