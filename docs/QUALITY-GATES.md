@@ -205,8 +205,7 @@ GitNexus config can only turn stats off, never force them back on. The hook also
 ## CI
 
 [`.github/workflows/gates.yml`](../.github/workflows/gates.yml) runs on every pull request into
-`main`, one job per gate. It runs on the self-hosted runners, and on GitHub-hosted ones for a pull
-request from a fork.
+`main`, one job per gate, on GitHub-hosted `ubuntu-24.04` runners.
 
 | job | what it runs | threshold |
 |---|---|---|

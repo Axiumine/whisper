@@ -17,7 +17,7 @@ concurrency:
 jobs:
   semgrep:
     name: semgrep
-    runs-on: ${{ github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || github.event.pull_request.user.login == 'dependabot[bot]' && 'dependabot-ci' || fromJSON('["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -37,7 +37,7 @@ jobs:
 
   trivy:
     name: trivy
-    runs-on: ${{ github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || github.event.pull_request.user.login == 'dependabot[bot]' && 'dependabot-ci' || fromJSON('["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -72,7 +72,7 @@ jobs:
 
   coverage:
     name: coverage
-    runs-on: ${{ github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || github.event.pull_request.user.login == 'dependabot[bot]' && 'dependabot-ci' || fromJSON('["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -89,7 +89,7 @@ jobs:
 
   integration:
     name: integration (live whisper-server)
-    runs-on: ${{ github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || github.event.pull_request.user.login == 'dependabot[bot]' && 'dependabot-ci' || fromJSON('["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # The official whisper.cpp image, CPU build. It ships the server, the ggml-base.en model and
@@ -108,7 +108,7 @@ jobs:
           version: 0.12.17
           enable-cache: false
 
-      # The host port is picked by Docker: the runners are shared.
+      # The host port is picked by Docker.
       - name: Start whisper-server
         run: |
           set -euo pipefail
@@ -134,7 +134,7 @@ jobs:
 
   mutation:
     name: mutation
-    runs-on: ${{ github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || github.event.pull_request.user.login == 'dependabot[bot]' && 'dependabot-ci' || fromJSON('["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -155,7 +155,7 @@ jobs:
     name: qodana
     # A pull request from a fork gets no secrets, and Qodana does not start without its token.
     if: ${{ !github.event.pull_request.head.repo.fork }}
-    runs-on: ${{ github.event.pull_request.head.repo.fork && fromJSON('["ubuntu-latest"]') || github.event.pull_request.user.login == 'dependabot[bot]' && 'dependabot-ci' || fromJSON('["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Require the Qodana token

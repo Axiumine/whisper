@@ -10,8 +10,8 @@ runs:
         node-version: 26.13.1
         package-manager-cache: false
 
-    # yarn.lock is a v1 lockfile. Yarn and its cache live in this job's temp folder: the runners are
-    # shared, so nothing is installed globally and no two jobs write the same cache.
+    # yarn.lock is a v1 lockfile. Yarn and its cache live in this job's temp folder: nothing is
+    # installed globally.
     - name: Install Yarn
       shell: bash
       run: |
