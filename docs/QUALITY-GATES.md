@@ -237,7 +237,7 @@ only, never on a pull request.
   `CompileError` and `RuntimeError` fail, a `Timeout` counts as *detected* (the mutant hung the
   suite, so it was caught) and an `Ignored` mutant — a reasoned `// Stryker disable`, see the
   register above — is excluded from the score. An empty scored population fails too.
-- **Qodana.** Needs the `QODANA_TOKEN` repository secret, and fails without it. It scans the tagged
+- **Qodana.** Reads `QODANA_TOKEN` from Infisical (folder `/whisper`) over GitHub OIDC, and fails without it. It scans the tagged
   commit, so a finding shows up at release time, after the merge.
 
 ### Bypassing a gate
