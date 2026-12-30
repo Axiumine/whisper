@@ -1,6 +1,6 @@
 # Semgrep — vendored ruleset
 
-SAST gate for `pre-push` (`docs/QUALITY-GATES.md`, gate 1/6). Every rule in `custom.yml` is
+SAST gate of CI: the `semgrep` job of `.github/workflows/gates.yml` (`docs/QUALITY-GATES.md`). Every rule in `custom.yml` is
 hand-written for this repo, encoding invariants from `CLAUDE.md` that no general-purpose linter or
 Qodana profile knows about (16 kHz mono, concurrency 1 toward `whisper-server`, zero runtime
 dependencies, and the rest — see the comment above each rule).
@@ -15,8 +15,8 @@ codebase — never added as a registry dependency.
 
 ## Run it
 
-This is exactly the command the gate runs (`.githooks/pre-push`), pinned to the image tag that
-hook greps out of this file:
+This is exactly the command the gate runs, pinned to the image tag that job greps out of this
+file:
 
 ```bash
 docker run --rm --network none -v "$PWD":/src:ro semgrep/semgrep:1.172.0 \
@@ -24,7 +24,7 @@ docker run --rm --network none -v "$PWD":/src:ro semgrep/semgrep:1.172.0 \
 ```
 
 `--network none` proves the offline claim above rather than just asserting it. `--error` makes any
-finding a non-zero exit, which is what actually blocks the push; `--quiet` is what the hook passes,
+finding a non-zero exit, which is what actually fails the job; `--quiet` is what the job passes,
 so a clean run prints nothing and a failing one prints only findings.
 
 For the human-readable form — full per-finding detail, no exit-code-only silence — drop `--quiet`:
@@ -33,10 +33,6 @@ For the human-readable form — full per-finding detail, no exit-code-only silen
 docker run --rm --network none -v "$PWD":/src:ro semgrep/semgrep:1.172.0 \
   semgrep --config /src/semgrep --metrics=off --disable-version-check /src
 ```
-
-Pull the image once if it is not present locally (`docker image inspect semgrep/semgrep:1.172.0`);
-the hook blocks rather than pulling on demand, so this is a one-time step per version bump, not a
-per-push cost.
 
 ## Rules
 

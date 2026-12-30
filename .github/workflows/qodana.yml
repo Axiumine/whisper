@@ -1,0 +1,60 @@
+name: Qodana
+
+# Qodana runs on a release tag only, never on a pull request. Image and thresholds: qodana.yaml.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  qodana:
+    name: qodana
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Node dependencies
+        uses: ./.github/actions/node-deps
+
+      # Qodana scores testCoverageThresholds from the report this writes under .qodana/code-coverage/.
+      - name: Tests and coverage
+        run: yarn coverage
+
+      # The Infisical settings are on this step alone: nothing that ran before it could see them.
+      - name: Read the Qodana token from Infisical
+        id: token
+        env:
+          INFISICAL_URL: ${{ secrets.INFISICAL_URL }}
+          INFISICAL_CA_CERTS: ${{ secrets.INFISICAL_CA_CERTS }}
+          INFISICAL_IDENTITY_ID: ${{ vars.INFISICAL_IDENTITY_ID }}
+          INFISICAL_PROJECT_ID: ${{ vars.INFISICAL_PROJECT_ID }}
+          INFISICAL_ENVIRONMENT: ${{ vars.INFISICAL_ENVIRONMENT }}
+          REPOSITORY_FOLDER: /whisper
+        run: |
+          set -euo pipefail
+          token="$(python3 -I .github/tools/read-infisical-secret.py QODANA_TOKEN)"
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      # Image and thresholds: qodana.yaml. A full scan of the tagged commit.
+      - name: Qodana scan
+        uses: JetBrains/qodana-action@3e8d76ff0e0241618abd808682f426afe84bab3f # v2026.2.2
+        env:
+          QODANA_TOKEN: ${{ steps.token.outputs.token }}
+        with:
+          pr-mode: false
+          use-caches: false
+          upload-result: false
+          use-annotations: false
+          post-pr-comment: false

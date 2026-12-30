@@ -46,7 +46,11 @@ export function resampleLinear(pcm: Float32Array, from: number, to: number): Flo
   const n = pcm.length;
   if (n === 0) return new Float32Array(0);
 
-  const outLength = Math.max(1, Math.round((n * to) / from));
+  // Divide by the input/output ratio, not `(n * to) / from`: a `*` slipped into
+  // that form asks for a TB-sized array, and a failed allocation kills a worker
+  // thread outright instead of failing a test.
+  const ratio = from / to;
+  const outLength = Math.max(1, Math.round(n / ratio));
   const out = new Float32Array(outLength);
   const step = outLength > 1 ? (n - 1) / (outLength - 1) : 0;
 

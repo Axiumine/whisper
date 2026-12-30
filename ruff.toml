@@ -1,5 +1,5 @@
 # ruff config shared by the whole repo (one root ruff.toml, not one per package:
-# see .githooks/pre-commit, check 4). Today the only Python part is
+# see .githooks/pre-push, gate 2). Today the only Python part is
 # tests-integration/ — the contract tests against whisper-server — so the
 # Vite/TypeScript tree is excluded wholesale: ruff has nothing to say about
 # .ts, and making it walk node_modules/dist would only waste time.
